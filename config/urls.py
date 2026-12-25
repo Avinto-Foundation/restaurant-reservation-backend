@@ -23,6 +23,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/v1/auth/', include('accounts.urls')),
     path('api/v1/', include('restaurants.urls')),
+    path('api/v1/', include('layouts.urls')),
 ]
 
 # Show uploaded files on your own computer. This adds nothing when DEBUG is

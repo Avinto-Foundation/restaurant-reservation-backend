@@ -10,8 +10,8 @@ that serves many restaurants.
 Each user has one role: guest, manager or staff. Each manager has one
 restaurant. The React frontend lives in a separate repository.
 
-> Built so far: user accounts, login, restaurant profiles and staff accounts.
-> Floor plans and bookings are the goal and are not built yet.
+> Built so far: user accounts, login, restaurant profiles, staff accounts and
+> floor plans. Bookings are the goal and are not built yet.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
 PostgreSQL, Pillow (checks uploaded pictures), pytest
@@ -144,6 +144,106 @@ Restaurant fields: only `name` is required.
   tokens stop working at once, and the email stays in use.
 - Uploaded files go in the `media/` folder. Django shows them only when
   `DEBUG=True`; a live server must serve that folder itself.
+
+## Floor plan endpoints
+
+All paths start with `/api/v1/`.
+
+| Method and path | What it does | Who |
+| --- | --- | --- |
+| `GET manage/floors/` | List your floors | Manager |
+| `POST manage/floors/` | Add a floor: `name`, `width`, `height`, optional `position` | Manager |
+| `PATCH manage/floors/{id}/` | Change some of those fields | Manager |
+| `DELETE manage/floors/{id}/` | Delete a floor and everything on it | Manager |
+| `GET manage/floors/{id}/layout/` | Load a whole floor | Manager |
+| `PUT manage/floors/{id}/layout/` | Save a whole floor | Manager |
+| `POST manage/floors/{id}/duplicate/` | Copy a floor, with new ids and table numbers | Manager |
+| `GET restaurants/{slug}/floors/` | Show the floors of a published restaurant | Everyone |
+
+A restaurant can have 3 floors, in positions 1 to 3. Adding or copying a fourth
+gives 409.
+
+### Coordinates
+
+- **`x` and `y` are the top-left corner of the object before rotation.** They
+  are measured from the top-left corner of the floor; `y` grows downwards.
+- **Objects rotate around their centre**, clockwise, by `rotation` degrees.
+  Rotating an object does not change its `x` and `y`.
+- The frontend must draw objects the same way. Some canvas libraries rotate
+  around the top-left corner unless told otherwise.
+- Sizes and positions use any unit you like, such as pixels, and may be
+  decimals. Zones do not rotate.
+
+### Example layout
+
+Send this to `PUT manage/floors/{id}/layout/`:
+
+```json
+{
+  "version": 1,
+  "zones": [
+    {
+      "id": "0b9f3a52-6c1e-4f0a-9d57-2f1f6a3c8e01",
+      "name": "River view",
+      "kind": "riverside",
+      "x": 0, "y": 0, "width": 400, "height": 300
+    }
+  ],
+  "tables": [
+    {
+      "id": "5d2c7e14-98ab-4c3d-8e6f-7a1b2c3d4e02",
+      "number": 1,
+      "shape": "rectangle",
+      "seats": 6,
+      "x": 100, "y": 80, "width": 120, "height": 60,
+      "rotation": 45,
+      "is_premium": true,
+      "deposit": "500.00"
+    }
+  ],
+  "items": [
+    {
+      "id": "c81e4b36-1f2d-4a5b-b3c4-9d8e7f6a5b03",
+      "kind": "plant",
+      "label": "Palm",
+      "x": 420, "y": 20, "width": 30, "height": 30,
+      "rotation": 0
+    }
+  ]
+}
+```
+
+The answer is the full saved floor: `id`, `name`, `position`, `width`,
+`height`, the new `version`, and the three lists, where each table also has its
+`zone`. The editor can keep working from it without loading the floor again.
+
+### Rules for saving
+
+- **Send everything.** An object missing from the lists is deleted. An optional
+  field you leave out goes back to its default. All three lists are required,
+  even when empty.
+- **All or nothing.** If anything is wrong, the API gives 400 and saves nothing.
+- **Send the version you loaded.** Each save raises it by 1. If somebody else
+  saved first, you get 409 and nothing changes: load the floor again.
+- **Keep the ids.** New objects may use a UUID made by the frontend. Send the
+  same id next time to change that object. An id from another floor gives 400.
+- **Zones are automatic.** A table joins the smallest zone that contains its
+  centre, or no zone (`null`). A `zone` in the request is ignored.
+- Objects must stay inside the floor after rotation, with a tolerance of 0.01
+  for rounding. Sizes must be more than 0, `rotation` 0 to 359, `seats` 1 to 20.
+- A floor can have 300 objects: zones, tables and items together.
+- Table numbers are unique in the whole restaurant, not only on one floor. Two
+  tables can swap numbers in one save.
+- `deposit` can be `null`, which means the restaurant's `default_deposit`.
+
+| Field | Allowed values |
+| --- | --- |
+| Zone `kind` | `indoor`, `balcony`, `riverside`, `oceanside`, `window`, `stage`, `other` |
+| Table `shape` | `round`, `square`, `rectangle` |
+| Item `kind` | `chair`, `plant`, `window`, `washroom`, `counter`, `stage`, `wall`, `door` |
+
+In the admin site, floor plans can be viewed and deleted but not edited, because
+an edit there would skip these checks.
 
 ## Run the tests
 
