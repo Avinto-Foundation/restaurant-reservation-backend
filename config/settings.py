@@ -76,6 +76,7 @@ INSTALLED_APPS = [
     # Our apps
     'accounts',
     'restaurants',
+    'layouts',
 ]
 
 MIDDLEWARE = [
