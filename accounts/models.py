@@ -3,6 +3,7 @@ from django.contrib.auth.models import (
     BaseUserManager,
     PermissionsMixin,
 )
+from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 from django.db.models.functions import Lower
@@ -93,7 +94,23 @@ class User(AbstractBaseUser, PermissionsMixin):
         # Forms call this before checking that the email is unique.
         super().clean()
         self.email = User.objects.normalize_email(self.email)
+        self.check_role_matches_membership()
 
     def save(self, *args, **kwargs):
         self.email = User.objects.normalize_email(self.email)
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'role' in update_fields:
+            self.check_role_matches_membership()
         super().save(*args, **kwargs)
+
+    def check_role_matches_membership(self):
+        """Refuse a new role if the user's restaurant membership has another."""
+        mismatch = (
+            User.objects.filter(pk=self.pk, membership__isnull=False)
+            .exclude(membership__role=self.role)
+            .exists()
+        )
+        if mismatch:
+            raise ValidationError(
+                {'role': 'This user has a restaurant membership with another role.'}
+            )
