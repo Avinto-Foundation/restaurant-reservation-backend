@@ -10,11 +10,11 @@ that serves many restaurants.
 Each user has one role: guest, manager or staff. Each manager has one
 restaurant. The React frontend lives in a separate repository.
 
-> Built so far: user accounts and login. Restaurants, floor plans and bookings
-> are the goal and are not built yet.
+> Built so far: user accounts, login, restaurant profiles and staff accounts.
+> Floor plans and bookings are the goal and are not built yet.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
-PostgreSQL, pytest
+PostgreSQL, Pillow (checks uploaded pictures), pytest
 
 ## Setup on Windows (PowerShell)
 
@@ -104,6 +104,46 @@ All paths start with `/api/v1/auth/`. Send and receive JSON.
   `Authorization: Bearer <access token>`.
 - An access token lasts 30 minutes and a refresh token lasts 7 days.
 - Every new endpoint needs login unless its view allows otherwise.
+
+## Restaurant endpoints
+
+All paths start with `/api/v1/`.
+
+| Method and path | What it does | Who |
+| --- | --- | --- |
+| `GET manage/restaurant/` | Show your restaurant | Manager |
+| `POST manage/restaurant/` | Create your restaurant, once only | Manager |
+| `PATCH manage/restaurant/` | Change some fields | Manager |
+| `POST manage/restaurant/images/` | Add a picture: `image`, optional `order` | Manager |
+| `DELETE manage/restaurant/images/{id}/` | Delete a picture | Manager |
+| `GET manage/staff/` | List active staff | Manager |
+| `POST manage/staff/` | Add staff: `email`, `full_name`, `password` | Manager |
+| `DELETE manage/staff/{id}/` | Remove staff; `id` is the user's id | Manager |
+| `GET restaurants/` | List published restaurants, 20 per page (`?page=2`) | Everyone |
+| `GET restaurants/{slug}/` | Show one published restaurant | Everyone |
+
+Restaurant fields: only `name` is required.
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `name` | | The `slug` is made from the first name and never changes |
+| `description` | Empty | |
+| `logo` | Empty | A picture |
+| `primary_color`, `secondary_color` | `#1A2B3C`, `#FFFFFF` | Hex colours |
+| `timezone` | `Asia/Kathmandu` | |
+| `booking_minutes` | `120` | Length of one booking |
+| `default_deposit` | `0.00` | |
+| `is_published` | `false` | Hidden from the public until `true` |
+
+- The API finds the restaurant from the logged-in user. An id from another
+  restaurant gives 404.
+- A second `POST manage/restaurant/` gives 409.
+- Send pictures as `multipart/form-data`. They must be JPG, PNG or WebP and
+  5 MB or smaller. The server gives each file a new random name.
+- Removing staff turns the account off instead of deleting it. Login and old
+  tokens stop working at once, and the email stays in use.
+- Uploaded files go in the `media/` folder. Django shows them only when
+  `DEBUG=True`; a live server must serve that folder itself.
 
 ## Run the tests
 
