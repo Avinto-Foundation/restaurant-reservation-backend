@@ -13,26 +13,43 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
-
-load_dotenv()
-
-
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Copy the values in .env into environment variables. Real environment
+# variables win over .env, so a server can set its own values.
+load_dotenv(BASE_DIR / '.env')
+
+
+def require_env(name):
+    """Return an environment variable, or stop with a clear error."""
+    value = os.getenv(name, '').strip()
+    if not value:
+        raise ImproperlyConfigured(
+            f'{name} is missing. Copy .env.example to .env and set {name}.'
+        )
+    return value
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-f$2o3j_r27y=-yvn0v2%6+u5*cf44&usmvlqjgmttzq_y*=&g)'
+SECRET_KEY = require_env('SECRET_KEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+# Off unless .env turns it on, so forgetting it is safe.
+DEBUG = os.getenv('DEBUG', 'False').strip().lower() in ('true', '1', 'yes')
 
-ALLOWED_HOSTS = []
+# Comma-separated list, for example: localhost,127.0.0.1
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv('ALLOWED_HOSTS', '').split(',')
+    if host.strip()
+]
 
 
 # Application definition
@@ -44,6 +61,9 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+
+    # Third-party
+    'rest_framework',
 ]
 
 MIDDLEWARE = [
@@ -82,11 +102,11 @@ WSGI_APPLICATION = 'config.wsgi.application'
 DATABASES = {
     'default': {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_NAME"),
-        "USER": os.getenv("DB_USER"),
-        "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": os.getenv("DB_HOST"),
-        "PORT": os.getenv("DB_PORT"),
+        "NAME": require_env("DB_NAME"),
+        "USER": require_env("DB_USER"),
+        "PASSWORD": require_env("DB_PASSWORD"),
+        "HOST": require_env("DB_HOST"),
+        "PORT": require_env("DB_PORT"),
     }
 }
 
@@ -115,7 +135,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'Asia/Kathmandu'
 
 USE_I18N = True
 
