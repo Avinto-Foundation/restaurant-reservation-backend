@@ -48,12 +48,28 @@ class Restaurant(models.Model):
     is_published = models.BooleanField(
         default=False, help_text='Only published restaurants are public.'
     )
+    # Empty means the layout is a draft. Publishing fills both, once only.
+    layout_published_at = models.DateTimeField(
+        null=True, blank=True, editable=False
+    )
+    layout_published_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name='+',
+        null=True,
+        blank=True,
+        editable=False,
+    )
 
     class Meta:
         ordering = ['name', 'id']
 
     def __str__(self):
         return self.name
+
+    @property
+    def layout_status(self):
+        return 'published' if self.layout_published_at else 'draft'
 
     def save(self, *args, **kwargs):
         if self.slug:

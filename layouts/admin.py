@@ -1,6 +1,10 @@
 from django.contrib import admin
+from django.core.exceptions import PermissionDenied
+from django.db import transaction
 
-from .models import Floor, FloorItem, Table, Zone
+from restaurants.models import Restaurant
+
+from .models import Floor, FloorItem, Table, TablePhoto, Zone
 
 
 class ViewOnlyAdmin(admin.ModelAdmin):
@@ -17,8 +21,39 @@ class ViewOnlyAdmin(admin.ModelAdmin):
         return False
 
 
+class LayoutAdmin(ViewOnlyAdmin):
+    """Also refuses to delete anything that belongs to a published layout.
+
+    Django asks the same question for everything a delete would take along,
+    so a restaurant with a published layout cannot be deleted here either.
+    """
+
+    restaurant_path = 'floor__restaurant'
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None:
+            for name in self.restaurant_path.split('__'):
+                obj = getattr(obj, name)
+            if obj.layout_published_at:
+                return False
+        return super().has_delete_permission(request, obj)
+
+    def delete_model(self, request, obj):
+        self.delete_queryset(request, self.model.objects.filter(pk=obj.pk))
+
+    @transaction.atomic
+    def delete_queryset(self, request, queryset):
+        # Look again after locking: the layout may be published just now.
+        ids = list(queryset.values_list(self.restaurant_path, flat=True))
+        restaurants = Restaurant.objects.order_by('pk').select_for_update()
+        if any(r.layout_published_at for r in restaurants.filter(pk__in=ids)):
+            raise PermissionDenied
+        queryset.delete()
+
+
 @admin.register(Floor)
-class FloorAdmin(ViewOnlyAdmin):
+class FloorAdmin(LayoutAdmin):
+    restaurant_path = 'restaurant'
     list_display = ('name', 'restaurant', 'position', 'version')
     list_select_related = ('restaurant',)
     search_fields = ('name', 'restaurant__name')
@@ -26,7 +61,7 @@ class FloorAdmin(ViewOnlyAdmin):
 
 
 @admin.register(Zone)
-class ZoneAdmin(ViewOnlyAdmin):
+class ZoneAdmin(LayoutAdmin):
     list_display = ('name', 'kind', 'floor')
     list_select_related = ('floor__restaurant',)
     list_filter = ('kind',)
@@ -34,15 +69,33 @@ class ZoneAdmin(ViewOnlyAdmin):
 
 
 @admin.register(Table)
-class TableAdmin(ViewOnlyAdmin):
-    list_display = ('number', 'floor', 'zone', 'seats', 'is_premium', 'deposit')
+class TableAdmin(LayoutAdmin):
+    list_display = (
+        'number',
+        'floor',
+        'zone',
+        'min_guests',
+        'max_guests',
+        'is_joinable',
+        'is_premium',
+        'deposit',
+    )
     list_select_related = ('floor__restaurant', 'zone')
-    list_filter = ('shape', 'is_premium')
+    list_filter = ('shape', 'is_premium', 'is_joinable')
     search_fields = ('number', 'floor__restaurant__name')
 
 
+@admin.register(TablePhoto)
+class TablePhotoAdmin(ViewOnlyAdmin):
+    """Photos can be deleted at any time, also after publishing."""
+
+    list_display = ('table', 'image')
+    list_select_related = ('table',)
+    search_fields = ('table__number', 'table__restaurant__name')
+
+
 @admin.register(FloorItem)
-class FloorItemAdmin(ViewOnlyAdmin):
+class FloorItemAdmin(LayoutAdmin):
     list_display = ('kind', 'label', 'floor')
     list_select_related = ('floor__restaurant',)
     list_filter = ('kind',)

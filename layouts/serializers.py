@@ -4,7 +4,15 @@ import uuid
 from rest_framework import serializers
 
 from .geometry import validate_positive
-from .models import Floor, FloorItem, Table, Zone
+from .models import (
+    MAX_FEATURE_LENGTH,
+    MAX_FEATURES,
+    Floor,
+    FloorItem,
+    Table,
+    TablePhoto,
+    Zone,
+)
 
 MAX_OBJECTS = 300
 
@@ -31,12 +39,23 @@ class NumberField(serializers.FloatField):
 
 
 class FloorSerializer(serializers.ModelSerializer):
-    width = NumberField(validators=[validate_positive])
-    height = NumberField(validators=[validate_positive])
+    width = NumberField(required=False, validators=[validate_positive])
+    height = NumberField(required=False, validators=[validate_positive])
+    layout_status = serializers.CharField(
+        source='restaurant.layout_status', read_only=True
+    )
 
     class Meta:
         model = Floor
-        fields = ['id', 'name', 'position', 'width', 'height', 'version']
+        fields = [
+            'id',
+            'name',
+            'position',
+            'width',
+            'height',
+            'version',
+            'layout_status',
+        ]
         read_only_fields = ['version']
         # Without a position, the first free one is used.
         extra_kwargs = {'position': {'required': False}}
@@ -60,7 +79,21 @@ class ZoneSerializer(LayoutObjectSerializer):
         fields = ['id', 'name', 'kind', *BOX]
 
 
+class TablePhotoSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = TablePhoto
+        fields = ['id', 'image']
+
+
 class TableSerializer(LayoutObjectSerializer):
+    features = serializers.ListField(
+        child=serializers.CharField(max_length=MAX_FEATURE_LENGTH),
+        max_length=MAX_FEATURES,
+        required=False,
+    )
+    # Photos have their own endpoints, so photos in a layout are ignored.
+    photos = TablePhotoSerializer(many=True, read_only=True)
+
     class Meta:
         model = Table
         fields = [
@@ -68,14 +101,43 @@ class TableSerializer(LayoutObjectSerializer):
             'zone',
             'number',
             'shape',
-            'seats',
+            'min_guests',
+            'max_guests',
+            'features',
+            'is_joinable',
             *BOX,
             'rotation',
             'is_premium',
             'deposit',
+            'photos',
         ]
         # The server works out the zone, so a zone in the request is ignored.
         read_only_fields = ['zone']
+
+    def to_internal_value(self, data):
+        # Unknown fields are normally ignored. For this old one that would
+        # quietly change the size of every table.
+        if isinstance(data, dict) and 'seats' in data:
+            raise serializers.ValidationError(
+                {'seats': ['Use min_guests and max_guests instead of seats.']}
+            )
+        return super().to_internal_value(data)
+
+    def validate(self, data):
+        # A field that was left out gets its default, so compare with that.
+        smallest, largest = (
+            data.get(name, Table._meta.get_field(name).default)
+            for name in ('min_guests', 'max_guests')
+        )
+        if smallest > largest:
+            raise serializers.ValidationError(
+                {
+                    'min_guests': [
+                        f'This must not be more than max_guests ({largest}).'
+                    ]
+                }
+            )
+        return data
 
 
 class FloorItemSerializer(LayoutObjectSerializer):
@@ -126,3 +188,14 @@ class LayoutSerializer(serializers.ModelSerializer):
                 {'tables': [f'Table number {repeat} is repeated.']}
             )
         return data
+
+
+class ManageLayoutSerializer(LayoutSerializer):
+    """The manager's view: the same layout, plus draft or published."""
+
+    layout_status = serializers.CharField(
+        source='restaurant.layout_status', read_only=True
+    )
+
+    class Meta(LayoutSerializer.Meta):
+        fields = [*LayoutSerializer.Meta.fields, 'layout_status']

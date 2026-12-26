@@ -51,7 +51,14 @@ class ManageRestaurantView(
     serializer_class = ManageRestaurantSerializer
 
     def get_object(self):
-        return self.get_restaurant()
+        restaurant = self.get_restaurant()
+        if self.request.method == 'PATCH':
+            # A save writes every column. Without this lock it could write
+            # back old values and undo a layout published a moment ago.
+            restaurant = Restaurant.objects.select_for_update().get(
+                pk=restaurant.pk
+            )
+        return restaurant
 
     def get(self, request):
         return self.retrieve(request)
@@ -59,6 +66,7 @@ class ManageRestaurantView(
     def post(self, request):
         return self.create(request)
 
+    @transaction.atomic
     def patch(self, request):
         return self.partial_update(request)
 

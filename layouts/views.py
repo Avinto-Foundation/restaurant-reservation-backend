@@ -1,32 +1,54 @@
 from django.shortcuts import get_object_or_404
 from rest_framework import generics, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from restaurants.models import Restaurant
+from restaurants.serializers import ManageRestaurantSerializer
 from restaurants.views import ManagerMixin
 
 from . import services
-from .serializers import FloorSerializer, LayoutSerializer
+from .models import TablePhoto
+from .serializers import (
+    FloorSerializer,
+    LayoutSerializer,
+    ManageLayoutSerializer,
+    TablePhotoSerializer,
+)
 
 # ManagerMixin finds the restaurant from the logged-in user. Floors are always
 # looked up inside that restaurant, so another manager's floor gives 404.
 
 
-class ManageFloorListView(ManagerMixin, generics.ListCreateAPIView):
+class FloorManagerMixin(ManagerMixin):
+    def get_restaurant(self):
+        restaurant = super().get_restaurant()
+        if self.request.method != 'GET':
+            # Say "published" before complaining about the data. services.py
+            # checks again after locking, which is the check that counts.
+            services.refuse_if_published(restaurant)
+        return restaurant
+
+
+class ManageFloorListView(FloorManagerMixin, generics.ListCreateAPIView):
     serializer_class = FloorSerializer
 
     def get_queryset(self):
         return self.get_restaurant().floors.all()
 
-    def perform_create(self, serializer):
-        serializer.instance = services.create_floor(
-            self.get_restaurant(), serializer.validated_data
+    def create(self, request):
+        restaurant = self.get_restaurant()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        floor = services.create_floor(restaurant, serializer.validated_data)
+        return Response(
+            self.get_serializer(floor).data, status=status.HTTP_201_CREATED
         )
 
 
-class ManageFloorDetailView(ManagerMixin, APIView):
+class ManageFloorDetailView(FloorManagerMixin, APIView):
     def patch(self, request, pk):
         restaurant = self.get_restaurant()
         floor = get_object_or_404(restaurant.floors, pk=pk)
@@ -40,7 +62,7 @@ class ManageFloorDetailView(ManagerMixin, APIView):
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
-class ManageFloorDuplicateView(ManagerMixin, APIView):
+class ManageFloorDuplicateView(FloorManagerMixin, APIView):
     def post(self, request, pk):
         copy = services.duplicate_floor(self.get_restaurant(), pk)
         return Response(
@@ -48,10 +70,17 @@ class ManageFloorDuplicateView(ManagerMixin, APIView):
         )
 
 
-class ManageLayoutView(ManagerMixin, APIView):
+class ManageLayoutView(FloorManagerMixin, APIView):
+    def answer(self, floor):
+        # The request is needed to build full picture addresses.
+        context = {'request': self.request}
+        return Response(ManageLayoutSerializer(floor, context=context).data)
+
     def get(self, request, pk):
-        floor = get_object_or_404(self.get_restaurant().floors, pk=pk)
-        return Response(LayoutSerializer(floor).data)
+        floors = self.get_restaurant().floors.prefetch_related(
+            *services.LAYOUT_PARTS
+        )
+        return self.answer(get_object_or_404(floors, pk=pk))
 
     def put(self, request, pk):
         restaurant = self.get_restaurant()
@@ -60,7 +89,46 @@ class ManageLayoutView(ManagerMixin, APIView):
         serializer.is_valid(raise_exception=True)
         saved = services.save_layout(restaurant, pk, serializer.validated_data)
         # Send back what was saved, so the editor need not load it again.
-        return Response(LayoutSerializer(saved).data)
+        return self.answer(saved)
+
+
+class ManageLayoutPublishView(ManagerMixin, APIView):
+    def post(self, request):
+        restaurant = self.get_restaurant()
+        # Only a real JSON true counts, because this cannot be undone.
+        data = request.data if isinstance(request.data, dict) else {}
+        if data.get('confirm') is not True:
+            raise ValidationError(
+                {
+                    'confirm': [
+                        'Send true to publish. This cannot be undone.'
+                    ]
+                }
+            )
+        restaurant = services.publish_layout(restaurant, request.user)
+        context = {'request': request}
+        return Response(
+            ManageRestaurantSerializer(restaurant, context=context).data
+        )
+
+
+class ManageTablePhotoCreateView(ManagerMixin, generics.CreateAPIView):
+    serializer_class = TablePhotoSerializer
+
+    def perform_create(self, serializer):
+        serializer.instance = services.add_photo(
+            self.get_restaurant(),
+            self.kwargs['table_id'],
+            serializer.validated_data['image'],
+        )
+
+
+class ManageTablePhotoDeleteView(ManagerMixin, generics.DestroyAPIView):
+    def get_queryset(self):
+        return TablePhoto.objects.filter(
+            table__restaurant=self.get_restaurant(),
+            table=self.kwargs['table_id'],
+        )
 
 
 class PublicFloorListView(generics.ListAPIView):
@@ -71,6 +139,9 @@ class PublicFloorListView(generics.ListAPIView):
 
     def get_queryset(self):
         restaurant = get_object_or_404(
-            Restaurant, slug=self.kwargs['slug'], is_published=True
+            Restaurant,
+            slug=self.kwargs['slug'],
+            is_published=True,
+            layout_published_at__isnull=False,
         )
-        return restaurant.floors.prefetch_related('zones', 'tables', 'items')
+        return restaurant.floors.prefetch_related(*services.LAYOUT_PARTS)

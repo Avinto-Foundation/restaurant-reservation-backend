@@ -152,6 +152,9 @@ def test_manager_creates_a_restaurant():
         'default_deposit': '0.00',
         'images': [],
         'is_published': False,
+        'layout_status': 'draft',
+        'layout_published_at': None,
+        'layout_published_by': None,
     }
     assert user.membership.restaurant == restaurant
     assert user.membership.role == 'manager'

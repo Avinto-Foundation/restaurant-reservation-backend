@@ -71,3 +71,7 @@ def logo_path(instance, filename):
 
 def gallery_path(instance, filename):
     return _random_name('gallery', filename)
+
+
+def table_photo_path(instance, filename):
+    return _random_name('tables', filename)

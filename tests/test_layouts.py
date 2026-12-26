@@ -1,22 +1,32 @@
 import json
 import re
+from io import BytesIO
 from pathlib import Path
 from threading import Barrier, Thread
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from django.contrib.admin import site
 from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.urls import reverse
+from django.utils import timezone
+from PIL import Image
 from rest_framework.test import APIClient
 
 from layouts import services
-from layouts.models import Floor, FloorItem, Table, Zone
+from layouts.models import Floor, FloorItem, Table, TablePhoto, Zone
 from restaurants.models import Membership, Restaurant
 
 pytestmark = pytest.mark.django_db
 
 FLOORS = '/api/v1/manage/floors/'
+PUBLISH = '/api/v1/manage/layout/publish/'
+RESTAURANT = '/api/v1/manage/restaurant/'
+SOME_ID = '0b9f3a52-6c1e-4f0a-9d57-2f1f6a3c8e01'
 
 
 def floor_url(floor):
@@ -33,6 +43,10 @@ def duplicate_url(floor):
 
 def public_url(restaurant):
     return f'/api/v1/restaurants/{restaurant.slug}/floors/'
+
+
+def photos_url(table_id):
+    return f'/api/v1/manage/tables/{table_id}/photos/'
 
 
 def client_for(user):
@@ -60,7 +74,23 @@ def make_floor(restaurant, position=1, **changes):
     )
 
 
-# What the frontend sends
+def picture():
+    file = BytesIO()
+    Image.new('RGB', (10, 10)).save(file, 'PNG')
+    return SimpleUploadedFile('table.png', file.getvalue())
+
+
+def add_photo(client, table_id):
+    return client.post(photos_url(table_id), {'image': picture()})
+
+
+def publish(client, data=None):
+    data = {'confirm': True} if data is None else data
+    return client.post(PUBLISH, data, format='json')
+
+
+# What the frontend sends. The test floors are 1000 x 800, far bigger than a
+# real one, so that the numbers in the wall tests stay whole.
 
 
 def zone_data(**changes):
@@ -130,6 +160,13 @@ def everything_saved():
     ]
 
 
+@pytest.fixture(autouse=True)
+def media_folder(settings, tmp_path):
+    """Keep test photos out of the real media folder."""
+    settings.MEDIA_ROOT = tmp_path
+    return tmp_path
+
+
 @pytest.fixture
 def restaurant():
     return Restaurant.objects.create(name='Momo House', is_published=True)
@@ -167,6 +204,9 @@ ENDPOINTS = [
     ('get', f'{FLOORS}1/layout/'),
     ('put', f'{FLOORS}1/layout/'),
     ('post', f'{FLOORS}1/duplicate/'),
+    ('post', PUBLISH),
+    ('post', photos_url(SOME_ID)),
+    ('delete', f'{photos_url(SOME_ID)}1/'),
 ]
 
 
@@ -200,7 +240,7 @@ def test_another_manager_is_refused(api, other_api, floor):
 # Floors
 
 
-def test_floors_fill_the_free_positions_up_to_three(api, restaurant):
+def test_floors_fill_the_free_positions_up_to_five(api, restaurant):
     data = {'name': 'Ground', 'width': 1000, 'height': 800.5}
 
     first = api.post(FLOORS, {**data, 'position': 2})
@@ -212,11 +252,20 @@ def test_floors_fill_the_free_positions_up_to_three(api, restaurant):
         'width': 1000.0,
         'height': 800.5,
         'version': 1,
+        'layout_status': 'draft',
     }
     assert api.post(FLOORS, data).json()['position'] == 1
-    assert api.post(FLOORS, data).json()['position'] == 3
+    for position in (3, 4, 5):
+        assert api.post(FLOORS, data).json()['position'] == position
     assert api.post(FLOORS, data).status_code == 409
-    assert [row['position'] for row in api.get(FLOORS).json()] == [1, 2, 3]
+    floors = api.get(FLOORS).json()
+    assert [row['position'] for row in floors] == [1, 2, 3, 4, 5]
+
+
+def test_a_new_floor_is_14_by_13_metres(api):
+    floor = api.post(FLOORS, {'name': 'Ground'}).json()
+
+    assert (floor['width'], floor['height']) == (14, 13)
 
 
 @pytest.mark.parametrize(
@@ -224,7 +273,7 @@ def test_floors_fill_the_free_positions_up_to_three(api, restaurant):
     [
         ('name', ''),
         ('position', 0),
-        ('position', 4),
+        ('position', 6),
         ('position', 1),  # Taken by the floor fixture.
         ('width', 0),
         ('height', -5),
@@ -241,7 +290,7 @@ def test_bad_floors_are_refused(api, floor, field, value):
     assert Floor.objects.get() == floor
 
 
-@pytest.mark.parametrize('position', [0, 1, 4])
+@pytest.mark.parametrize('position', [0, 1, 6])
 def test_database_enforces_the_floor_positions(restaurant, floor, position):
     with pytest.raises(IntegrityError), transaction.atomic():
         make_floor(restaurant, position)
@@ -281,7 +330,14 @@ def test_floor_cannot_become_too_small_for_its_objects(api, floor):
 def test_put_returns_the_full_saved_layout(api, floor):
     zone, item = zone_data(), item_data(label='Palm', rotation=10)
     table = table_data(
-        7, seats=6, rotation=45, is_premium=True, deposit='500.00'
+        7,
+        min_guests=2,
+        max_guests=6,
+        features=['Sea view', 'Quiet'],
+        is_joinable=True,
+        rotation=45,
+        is_premium=True,
+        deposit='500.00',
     )
 
     saved = save(api, floor, layout(1, [zone], [table], [item]))
@@ -294,8 +350,9 @@ def test_put_returns_the_full_saved_layout(api, floor):
         'height': 800.0,
         'version': 2,
         'zones': [zone],
-        'tables': [{**table, 'zone': zone['id']}],
+        'tables': [{**table, 'zone': zone['id'], 'photos': []}],
         'items': [item],
+        'layout_status': 'draft',
     }
     assert api.get(layout_url(floor)).json() == saved
 
@@ -317,7 +374,10 @@ def test_defaults_and_server_made_ids(api, floor):
     saved = save(api, floor, layout(tables=[table]))['tables'][0]
 
     assert saved['id'] == str(Table.objects.get().pk)
-    assert saved['seats'] == 4
+    assert saved['min_guests'] == 1
+    assert saved['max_guests'] == 4
+    assert saved['features'] == []
+    assert saved['is_joinable'] is False
     assert saved['rotation'] == 0
     assert saved['is_premium'] is False
     assert saved['deposit'] is None
@@ -473,8 +533,15 @@ BAD_LAYOUTS = {
     'x is too big': layout(2, items=[item_data(x=10**400)]),
     'rotation 360': layout(2, tables=[table_data(rotation=360)]),
     'rotation -1': layout(2, items=[item_data(rotation=-1)]),
-    'seats 0': layout(2, tables=[table_data(seats=0)]),
-    'seats 21': layout(2, tables=[table_data(seats=21)]),
+    'min 0': layout(2, tables=[table_data(min_guests=0)]),
+    'max 21': layout(2, tables=[table_data(max_guests=21)]),
+    'min above max': layout(2, tables=[table_data(min_guests=5, max_guests=4)]),
+    'min above default max': layout(2, tables=[table_data(min_guests=5)]),
+    'old seats field': layout(2, tables=[table_data(seats=4)]),
+    '9 features': layout(2, tables=[table_data(features=['Quiet'] * 9)]),
+    'long feature': layout(2, tables=[table_data(features=['x' * 31])]),
+    'empty feature': layout(2, tables=[table_data(features=[''])]),
+    'features not a list': layout(2, tables=[table_data(features='Quiet')]),
     'number 0': layout(2, tables=[table_data(0)]),
     'negative deposit': layout(2, tables=[table_data(deposit='-1')]),
     'unknown shape': layout(2, tables=[table_data(shape='star')]),
@@ -506,6 +573,30 @@ def test_bad_layouts_change_nothing(api, floor, case):
 
     assert response.status_code == 400
     assert everything_saved() == before
+
+
+def test_old_seats_field_says_what_to_use_instead(api, floor):
+    response = put(api, floor, layout(tables=[table_data(seats=4)]))
+
+    assert response.status_code == 400
+    message = 'Use min_guests and max_guests instead of seats.'
+    assert message in str(response.json()['tables'])
+
+
+@pytest.mark.parametrize('smallest, largest', [(0, 4), (5, 4), (1, 21)])
+def test_database_enforces_the_guest_limits(floor, smallest, largest):
+    with pytest.raises(IntegrityError), transaction.atomic():
+        Table.objects.create(
+            floor=floor, number=1, shape='round', x=0, y=0, width=1, height=1,
+            min_guests=smallest, max_guests=largest,
+        )
+
+
+def test_new_kinds_are_allowed(api, floor):
+    zones = [zone_data(kind=kind) for kind in ('terrace', 'bar')]
+    items = [item_data(kind=k) for k in ('sofa', 'umbrella', 'entrance')]
+
+    save(api, floor, layout(1, zones=zones, items=items))
 
 
 def test_a_crash_halfway_changes_nothing(api, floor, monkeypatch):
@@ -651,7 +742,10 @@ def test_zone_comes_from_the_centre_of_the_table(api, floor):
 def test_duplicate_copies_everything_with_new_ids(api, restaurant, floor):
     zone = zone_data()
     tables = [
-        table_data(3, seats=8, deposit='250.00', is_premium=True),
+        table_data(
+            3, max_guests=8, features=['Quiet'], is_joinable=True,
+            deposit='250.00', is_premium=True,
+        ),
         table_data(7, x=600),
     ]
     original = save(api, floor, layout(1, [zone], tables, [item_data()]))
@@ -683,12 +777,12 @@ def test_duplicate_copies_everything_with_new_ids(api, restaurant, floor):
     assert api.get(layout_url(floor)).json() == original
 
 
-def test_duplicate_is_refused_when_there_are_three_floors(api, restaurant, floor):
-    make_floor(restaurant, 2)
-    make_floor(restaurant, 3)
+def test_duplicate_is_refused_when_there_are_five_floors(api, restaurant, floor):
+    for position in (2, 3, 4, 5):
+        make_floor(restaurant, position)
 
     assert api.post(duplicate_url(floor)).status_code == 409
-    assert Floor.objects.count() == 3
+    assert Floor.objects.count() == 5
 
 
 def test_duplicate_is_refused_when_numbers_run_out(api, floor):
@@ -698,21 +792,266 @@ def test_duplicate_is_refused_when_numbers_run_out(api, floor):
     assert Floor.objects.count() == 1
 
 
+# Table photos
+
+
+@pytest.fixture
+def table(api, floor):
+    """The id of a saved table."""
+    return save(api, floor, layout(tables=[table_data()]))['tables'][0]['id']
+
+
+def files_in(folder):
+    return [path for path in folder.rglob('*') if path.is_file()]
+
+
+def test_a_table_can_have_three_photos(api, floor, table, media_folder):
+    photos = [add_photo(api, table).json() for _ in range(3)]
+
+    assert add_photo(api, table).status_code == 409
+    assert len(files_in(media_folder)) == 3
+    loaded = api.get(layout_url(floor)).json()
+    assert loaded['tables'][0]['photos'] == photos
+    assert photos[0]['image'].startswith('http://testserver/media/tables/')
+    # Saving the layout again keeps the photos and shows them in the answer.
+    assert save(api, floor, loaded)['tables'][0]['photos'] == photos
+
+
+def test_a_photo_must_be_a_real_picture(api, table):
+    fake = SimpleUploadedFile('table.png', b'not a picture')
+
+    response = api.post(photos_url(table), {'image': fake})
+
+    assert response.status_code == 400
+    assert not TablePhoto.objects.exists()
+
+
+def test_photo_files_go_away_with_the_photo_or_its_table(
+    api, floor, table, media_folder, django_capture_on_commit_callbacks
+):
+    first = add_photo(api, table).json()['id']
+    add_photo(api, table)
+
+    with django_capture_on_commit_callbacks(execute=True):
+        response = api.delete(f'{photos_url(table)}{first}/')
+    assert response.status_code == 204
+    assert len(files_in(media_folder)) == 1
+
+    with django_capture_on_commit_callbacks(execute=True):
+        save(api, floor, layout(2))  # Deletes the table.
+    assert files_in(media_folder) == []
+
+
+def test_another_manager_cannot_touch_photos(api, other_api, table):
+    photo = add_photo(api, table).json()['id']
+
+    assert add_photo(other_api, table).status_code == 404
+    url = f'{photos_url(table)}{photo}/'
+    assert other_api.delete(url).status_code == 404
+    assert TablePhoto.objects.count() == 1
+
+
+def test_duplicate_does_not_copy_photos(api, table, floor):
+    add_photo(api, table)
+
+    copy = api.post(duplicate_url(floor)).json()
+
+    tables = api.get(f'{FLOORS}{copy["id"]}/layout/').json()['tables']
+    assert [table['photos'] for table in tables] == [[]]
+    assert TablePhoto.objects.count() == 1
+
+
+# Publish the layout
+
+
+def test_publishing_shows_who_and_when(api, restaurant, floor, table):
+    assert api.get(RESTAURANT).json()['layout_status'] == 'draft'
+
+    response = publish(api)
+
+    assert response.status_code == 200
+    assert response.json() == api.get(RESTAURANT).json()
+    assert response.json()['layout_status'] == 'published'
+    assert response.json()['layout_published_at']
+    assert response.json()['layout_published_by'] == 'Test Person'
+    assert api.get(FLOORS).json()[0]['layout_status'] == 'published'
+    assert api.get(layout_url(floor)).json()['layout_status'] == 'published'
+
+
+@pytest.mark.parametrize(
+    'data', [{}, [], {'confirm': False}, {'confirm': 'true'}, {'confirm': 1}]
+)
+def test_publishing_needs_confirm_true(api, restaurant, table, data):
+    response = publish(api, data)
+
+    assert response.status_code == 400
+    assert 'confirm' in response.json()
+    restaurant.refresh_from_db()
+    assert restaurant.layout_status == 'draft'
+
+
+def test_every_floor_needs_a_table_before_publishing(api, restaurant):
+    assert publish(api).status_code == 409  # There is no floor at all.
+
+    save(api, make_floor(restaurant, 1), layout(tables=[table_data()]))
+    make_floor(restaurant, 2, name='Roof')
+    response = publish(api)
+
+    assert response.status_code == 409
+    assert 'Roof' in response.json()['detail']
+    assert 'Floor 1' not in response.json()['detail']
+    restaurant.refresh_from_db()
+    assert restaurant.layout_status == 'draft'
+
+
+def test_nothing_changes_after_publishing(api, restaurant, floor, table):
+    publish(api)
+    restaurant.refresh_from_db()
+    published_at = restaurant.layout_published_at
+    before = everything_saved()
+
+    responses = [
+        api.post(FLOORS, {'name': 'Roof'}),
+        api.patch(floor_url(floor), {'name': 'Roof'}),
+        api.delete(floor_url(floor)),
+        api.post(duplicate_url(floor)),
+        put(api, floor, layout(2, tables=[table_data()])),
+        put(api, floor, {'wrong': 'data'}),
+        publish(api),
+    ]
+
+    assert [response.status_code for response in responses] == [409] * 7
+    assert everything_saved() == before
+    # Sending the fields to the restaurant does not unpublish it either.
+    api.patch(RESTAURANT, {'layout_published_at': None}, format='json')
+    restaurant.refresh_from_db()
+    assert restaurant.layout_published_at == published_at
+
+
+def test_photos_can_still_change_after_publishing(api, table):
+    publish(api)
+
+    photo = add_photo(api, table)
+
+    assert photo.status_code == 201
+    url = f'{photos_url(table)}{photo.json()["id"]}/'
+    assert api.delete(url).status_code == 204
+
+
+def at_the_same_moment(*actions):
+    """Run the actions in threads and return their sorted status codes."""
+    barrier = Barrier(len(actions))
+    codes = []
+
+    def run(action):
+        try:
+            barrier.wait(timeout=10)
+            codes.append(action().status_code)
+        finally:
+            connection.close()  # Each thread has its own connection.
+
+    threads = [Thread(target=run, args=[action]) for action in actions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    return sorted(codes)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_publishing_and_saving_at_the_same_moment():
+    restaurant = Restaurant.objects.create(name='Momo House')
+    user, floor = make_user('manager', restaurant), make_floor(restaurant)
+    save(client_for(user), floor, layout(tables=[table_data()]))
+
+    # This save removes the only table, so only one of the two can work.
+    codes = at_the_same_moment(
+        lambda: publish(client_for(user)),
+        lambda: put(client_for(user), floor, layout(2)),
+    )
+
+    assert codes == [200, 409]
+    restaurant.refresh_from_db()
+    published = restaurant.layout_status == 'published'
+    assert Table.objects.exists() == published
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_waiting_save_sees_that_the_layout_was_published():
+    restaurant = Restaurant.objects.create(name='Momo House')
+    user, floor = make_user('manager', restaurant), make_floor(restaurant)
+    codes = []
+
+    def save_layout():
+        try:
+            codes.append(put(client_for(user), floor, layout()).status_code)
+        finally:
+            connection.close()
+
+    # Hold the lock, so the save passes the first check and then waits.
+    with transaction.atomic():
+        services.lock_restaurant(restaurant)
+        thread = Thread(target=save_layout)
+        thread.start()
+        thread.join(timeout=1)
+        assert thread.is_alive()
+        Restaurant.objects.update(layout_published_at=timezone.now())
+    thread.join(timeout=30)
+
+    assert codes == [409]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_changing_the_restaurant_cannot_undo_publishing():
+    restaurant = Restaurant.objects.create(name='Momo House')
+    user = make_user('manager', restaurant)
+    codes = []
+
+    def rename():
+        try:
+            response = client_for(user).patch(RESTAURANT, {'name': 'New'})
+            codes.append(response.status_code)
+        finally:
+            connection.close()
+
+    with transaction.atomic():
+        services.lock_restaurant(restaurant)
+        thread = Thread(target=rename)
+        thread.start()
+        thread.join(timeout=1)
+        assert thread.is_alive()
+        Restaurant.objects.update(layout_published_at=timezone.now())
+    thread.join(timeout=30)
+
+    assert codes == [200]
+    restaurant.refresh_from_db()
+    assert restaurant.name == 'New'
+    assert restaurant.layout_status == 'published'
+
+
 # What the public sees
 
 
-def test_public_sees_floors_of_published_restaurants_only(
+def test_public_sees_floors_only_when_both_are_published(
     api, restaurant, floor
 ):
     second = make_floor(restaurant, 2)
-    saved = save(api, floor, layout(1, [zone_data()], [table_data()]))
+    save(api, floor, layout(1, [zone_data()], [table_data(1)]))
+    save(api, second, layout(1, tables=[table_data(2)]))
+    add_photo(api, Table.objects.get(number=1).pk)
     client = APIClient()
+    assert client.get(public_url(restaurant)).status_code == 404  # A draft.
+    publish(api)
     # An old token must not block a public page.
     client.credentials(HTTP_AUTHORIZATION='Bearer old')
 
     response = client.get(public_url(restaurant))
     assert response.status_code == 200
-    assert response.json() == [saved, api.get(layout_url(second)).json()]
+    expected = [api.get(layout_url(f)).json() for f in (floor, second)]
+    for row in expected:
+        del row['layout_status']  # Only managers need it.
+    assert response.json() == expected
+    assert len(expected[0]['tables'][0]['photos']) == 1
 
     restaurant.is_published = False
     restaurant.save()
@@ -739,7 +1078,88 @@ def test_admin_can_look_but_not_edit(client, api, floor, model):
     assert client.get(reverse(f'{name}_add')).status_code == 403
 
 
-def test_the_readme_example_works(api, floor):
+def make_admin():
+    return get_user_model().objects.create_superuser(
+        email='admin@example.com', password='x', full_name='Admin'
+    )
+
+
+@pytest.mark.parametrize('model', [Floor, Zone, Table, FloorItem, Restaurant])
+def test_admin_can_delete_drafts_but_not_published_layouts(
+    client, api, floor, model
+):
+    save(api, floor, layout(1, [zone_data()], [table_data()], [item_data()]))
+    client.force_login(make_admin())
+    name = f'admin:{model._meta.app_label}_{model._meta.model_name}'
+    row = model.objects.get()
+    delete_page = reverse(f'{name}_delete', args=[row.pk])
+    list_page = reverse(f'{name}_changelist')
+    bulk = {
+        'action': 'delete_selected', '_selected_action': [row.pk], 'post': 'yes'
+    }
+
+    publish(api)
+    assert client.post(delete_page, {'post': 'yes'}).status_code == 403
+    client.post(list_page, bulk)
+    assert model.objects.filter(pk=row.pk).exists()
+
+    Restaurant.objects.update(layout_published_at=None)
+    assert client.post(delete_page, {'post': 'yes'}).status_code == 302
+    assert not model.objects.filter(pk=row.pk).exists()
+
+
+def test_admin_can_delete_photos_after_publishing(client, api, table):
+    photo = add_photo(api, table).json()['id']
+    publish(api)
+    client.force_login(make_admin())
+
+    url = reverse('admin:layouts_tablephoto_delete', args=[photo])
+    assert client.post(url, {'post': 'yes'}).status_code == 302
+    assert not TablePhoto.objects.exists()
+
+
+def test_admin_edit_with_old_data_cannot_undo_publishing(restaurant):
+    opened_earlier = Restaurant.objects.get()
+    Restaurant.objects.update(layout_published_at=timezone.now())
+
+    opened_earlier.name = 'New'
+    form = SimpleNamespace(changed_data=['name'])
+    site.get_model_admin(Restaurant).save_model(
+        None, opened_earlier, form, change=True
+    )
+
+    restaurant.refresh_from_db()
+    assert restaurant.name == 'New'
+    assert restaurant.layout_status == 'published'
+
+
+@pytest.mark.django_db(transaction=True)
+def test_migration_keeps_old_seats_as_max_guests():
+    old = [('layouts', '0001_initial')]
+    newest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+    try:
+        MigrationExecutor(connection).migrate(old)
+        apps = MigrationExecutor(connection).loader.project_state(old).apps
+        restaurant = apps.get_model('restaurants', 'Restaurant').objects.create(
+            name='Old Place', slug='old-place'
+        )
+        floor = apps.get_model('layouts', 'Floor').objects.create(
+            restaurant=restaurant, name='A', position=1, width=10, height=10
+        )
+        apps.get_model('layouts', 'Table').objects.create(
+            floor=floor, restaurant=restaurant, number=1, shape='round',
+            seats=7, x=0, y=0, width=1, height=1,
+        )
+    finally:
+        MigrationExecutor(connection).migrate(newest)
+
+    table = Table.objects.get()
+    assert (table.min_guests, table.max_guests) == (1, 7)
+
+
+def test_the_readme_example_works(api, restaurant):
+    # The example must fit on a floor with the default size.
+    floor = Floor.objects.create(restaurant=restaurant, name='A', position=1)
     readme = Path(__file__).parent.parent / 'README.md'
     example = re.search(r'```json\n(.*?)```', readme.read_text('utf-8'), re.S)
 

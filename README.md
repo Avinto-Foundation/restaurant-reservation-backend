@@ -3,7 +3,7 @@
 Backend API for the Restaurant Table Reservation Platform, a capstone project
 that serves many restaurants.
 
-- **Managers** draw floor plans for their restaurant (up to 3 floors).
+- **Managers** draw floor plans for their restaurant (1 to 5 floors).
 - **Guests** book an exact table on a live floor plan.
 - **Staff** manage service.
 
@@ -135,6 +135,10 @@ Restaurant fields: only `name` is required.
 | `default_deposit` | `0.00` | |
 | `is_published` | `false` | Hidden from the public until `true` |
 
+The manager's answer also has `layout_status` (`draft` or `published`),
+`layout_published_at` and `layout_published_by` (a name). They cannot be changed
+here; see [Publishing the layout](#publishing-the-layout).
+
 - The API finds the restaurant from the logged-in user. An id from another
   restaurant gives 404.
 - A second `POST manage/restaurant/` gives 409.
@@ -152,16 +156,41 @@ All paths start with `/api/v1/`.
 | Method and path | What it does | Who |
 | --- | --- | --- |
 | `GET manage/floors/` | List your floors | Manager |
-| `POST manage/floors/` | Add a floor: `name`, `width`, `height`, optional `position` | Manager |
+| `POST manage/floors/` | Add a floor: `name`, optional `width`, `height`, `position` | Manager |
 | `PATCH manage/floors/{id}/` | Change some of those fields | Manager |
 | `DELETE manage/floors/{id}/` | Delete a floor and everything on it | Manager |
 | `GET manage/floors/{id}/layout/` | Load a whole floor | Manager |
 | `PUT manage/floors/{id}/layout/` | Save a whole floor | Manager |
 | `POST manage/floors/{id}/duplicate/` | Copy a floor, with new ids and table numbers | Manager |
-| `GET restaurants/{slug}/floors/` | Show the floors of a published restaurant | Everyone |
+| `POST manage/layout/publish/` | Publish the layout, once only: `{"confirm": true}` | Manager |
+| `POST manage/tables/{id}/photos/` | Add a table photo: `image` | Manager |
+| `DELETE manage/tables/{id}/photos/{photo_id}/` | Delete a table photo | Manager |
+| `GET restaurants/{slug}/floors/` | Show the floors, when the restaurant and its layout are both published | Everyone |
 
-A restaurant can have 3 floors, in positions 1 to 3. Adding or copying a fourth
-gives 409.
+A restaurant can have 1 to 5 floors, in positions 1 to 5. Adding or copying a
+sixth gives 409. A new floor is 14 x 13 metres unless you send a size.
+
+### Publishing the layout
+
+- A layout starts as a draft that only the manager can see. The public floors
+  endpoint gives 404 until the restaurant (`is_published`) and the layout are
+  both published.
+- `confirm` must be the JSON value `true`, otherwise the API gives 400.
+- Every floor needs at least one table, and there must be at least one floor,
+  otherwise the API gives 409.
+- **Publishing cannot be undone.** After it, every change to a floor or layout
+  gives 409. Table photos can still be added and deleted.
+- `layout_status` in the manager's restaurant, floor and layout answers is
+  `draft` or `published`.
+
+### Table photos
+
+- A table can have 3 photos; a fourth gives 409. The rules for pictures are the
+  same as for the restaurant's pictures.
+- Save the table first, then use its `id` in the address.
+- Each table in a layout answer has `photos`, a list of `id` and `image`. Photos
+  sent in a layout are ignored, so saving a layout never changes them.
+- Copying a floor does not copy its photos.
 
 ### Coordinates
 
@@ -171,8 +200,8 @@ gives 409.
   Rotating an object does not change its `x` and `y`.
 - The frontend must draw objects the same way. Some canvas libraries rotate
   around the top-left corner unless told otherwise.
-- Sizes and positions use any unit you like, such as pixels, and may be
-  decimals. Zones do not rotate.
+- **All sizes and positions are in metres** and may be decimals, such as `1.2`.
+  The frontend turns metres into pixels. Zones do not rotate.
 
 ### Example layout
 
@@ -186,7 +215,7 @@ Send this to `PUT manage/floors/{id}/layout/`:
       "id": "0b9f3a52-6c1e-4f0a-9d57-2f1f6a3c8e01",
       "name": "River view",
       "kind": "riverside",
-      "x": 0, "y": 0, "width": 400, "height": 300
+      "x": 0, "y": 0, "width": 6, "height": 5
     }
   ],
   "tables": [
@@ -194,8 +223,11 @@ Send this to `PUT manage/floors/{id}/layout/`:
       "id": "5d2c7e14-98ab-4c3d-8e6f-7a1b2c3d4e02",
       "number": 1,
       "shape": "rectangle",
-      "seats": 6,
-      "x": 100, "y": 80, "width": 120, "height": 60,
+      "min_guests": 2,
+      "max_guests": 6,
+      "features": ["River view", "Quiet"],
+      "is_joinable": false,
+      "x": 1.5, "y": 1.2, "width": 1.8, "height": 0.9,
       "rotation": 45,
       "is_premium": true,
       "deposit": "500.00"
@@ -206,7 +238,7 @@ Send this to `PUT manage/floors/{id}/layout/`:
       "id": "c81e4b36-1f2d-4a5b-b3c4-9d8e7f6a5b03",
       "kind": "plant",
       "label": "Palm",
-      "x": 420, "y": 20, "width": 30, "height": 30,
+      "x": 7, "y": 0.5, "width": 0.5, "height": 0.5,
       "rotation": 0
     }
   ]
@@ -214,8 +246,8 @@ Send this to `PUT manage/floors/{id}/layout/`:
 ```
 
 The answer is the full saved floor: `id`, `name`, `position`, `width`,
-`height`, the new `version`, and the three lists, where each table also has its
-`zone`. The editor can keep working from it without loading the floor again.
+`height`, the new `version`, `layout_status`, and the three lists, where each
+table also has its `zone` and `photos`. The editor can keep working from it without loading the floor again.
 
 ### Rules for saving
 
@@ -230,7 +262,12 @@ The answer is the full saved floor: `id`, `name`, `position`, `width`,
 - **Zones are automatic.** A table joins the smallest zone that contains its
   centre, or no zone (`null`). A `zone` in the request is ignored.
 - Objects must stay inside the floor after rotation, with a tolerance of 0.01
-  for rounding. Sizes must be more than 0, `rotation` 0 to 359, `seats` 1 to 20.
+  (1 cm) for rounding. Sizes must be more than 0, `rotation` 0 to 359.
+- `min_guests` (default 1) and `max_guests` (default 4) are 1 to 20, and the
+  minimum cannot be above the maximum. They replace `seats`: sending `seats`
+  gives 400.
+- `features` is a list of up to 8 texts of up to 30 letters each. `is_joinable`
+  (default `false`) says that the table can be joined with another one.
 - A floor can have 300 objects: zones, tables and items together.
 - Table numbers are unique in the whole restaurant, not only on one floor. Two
   tables can swap numbers in one save.
@@ -238,12 +275,13 @@ The answer is the full saved floor: `id`, `name`, `position`, `width`,
 
 | Field | Allowed values |
 | --- | --- |
-| Zone `kind` | `indoor`, `balcony`, `riverside`, `oceanside`, `window`, `stage`, `other` |
+| Zone `kind` | `indoor`, `balcony`, `riverside`, `oceanside`, `window`, `stage`, `terrace`, `bar`, `other` |
 | Table `shape` | `round`, `square`, `rectangle` |
-| Item `kind` | `chair`, `plant`, `window`, `washroom`, `counter`, `stage`, `wall`, `door` |
+| Item `kind` | `chair`, `plant`, `window`, `washroom`, `counter`, `stage`, `wall`, `door`, `sofa`, `umbrella`, `entrance` |
 
 In the admin site, floor plans can be viewed and deleted but not edited, because
-an edit there would skip these checks.
+an edit there would skip these checks. After the layout is published they cannot
+be deleted there either, and neither can the restaurant. Photos still can.
 
 ## Run the tests
 

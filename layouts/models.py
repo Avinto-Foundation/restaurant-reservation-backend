@@ -5,11 +5,20 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 from restaurants.models import Restaurant
+from restaurants.validators import table_photo_path, validate_image_upload
 
 from .geometry import validate_positive
 
-MAX_FLOORS = 3
+# Every size and position is in metres.
+DEFAULT_FLOOR_WIDTH = 14
+DEFAULT_FLOOR_HEIGHT = 13
+
+MAX_FLOORS = 5
 MAX_TABLE_NUMBER = 9999
+MAX_GUESTS = 20
+MAX_FEATURES = 8
+MAX_FEATURE_LENGTH = 30
+MAX_TABLE_PHOTOS = 3
 
 
 class Floor(models.Model):
@@ -20,19 +29,23 @@ class Floor(models.Model):
     position = models.PositiveSmallIntegerField(
         validators=[MinValueValidator(1), MaxValueValidator(MAX_FLOORS)]
     )
-    width = models.FloatField(validators=[validate_positive])
-    height = models.FloatField(validators=[validate_positive])
+    width = models.FloatField(
+        default=DEFAULT_FLOOR_WIDTH, validators=[validate_positive]
+    )
+    height = models.FloatField(
+        default=DEFAULT_FLOOR_HEIGHT, validators=[validate_positive]
+    )
     # Goes up by 1 on every layout save. An old number means that somebody
     # else has saved since the editor was opened.
     version = models.PositiveIntegerField(default=1, editable=False)
 
     class Meta:
         ordering = ['position']
-        # Together these two rules make a fourth floor impossible.
+        # Together these two rules make a sixth floor impossible.
         constraints = [
             models.CheckConstraint(
                 condition=models.Q(position__range=(1, MAX_FLOORS)),
-                name='floor_position_1_to_3',
+                name='floor_position_1_to_5',
             ),
             models.UniqueConstraint(
                 fields=['restaurant', 'position'],
@@ -67,6 +80,8 @@ class Zone(LayoutObject):
         OCEANSIDE = 'oceanside'
         WINDOW = 'window'
         STAGE = 'stage'
+        TERRACE = 'terrace'
+        BAR = 'bar'
         OTHER = 'other'
 
     floor = models.ForeignKey(
@@ -111,8 +126,18 @@ class Table(LayoutObject):
         validators=[MinValueValidator(1), MaxValueValidator(MAX_TABLE_NUMBER)]
     )
     shape = models.CharField(max_length=10, choices=Shape.choices)
-    seats = models.PositiveSmallIntegerField(
-        default=4, validators=[MinValueValidator(1), MaxValueValidator(20)]
+    min_guests = models.PositiveSmallIntegerField(
+        default=1,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_GUESTS)],
+    )
+    max_guests = models.PositiveSmallIntegerField(
+        default=4,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_GUESTS)],
+    )
+    # A list of short texts, such as "sea view". The serializer checks it.
+    features = models.JSONField(default=list, blank=True)
+    is_joinable = models.BooleanField(
+        default=False, help_text='Can be pushed together with another table.'
     )
     rotation = models.PositiveSmallIntegerField(
         default=0, validators=[MaxValueValidator(359)]
@@ -137,6 +162,14 @@ class Table(LayoutObject):
                 name='unique_table_number_per_restaurant',
                 deferrable=models.Deferrable.DEFERRED,
             ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    min_guests__gte=1,
+                    min_guests__lte=models.F('max_guests'),
+                    max_guests__lte=MAX_GUESTS,
+                ),
+                name='table_guests_1_to_20_min_up_to_max',
+            ),
         ]
 
     def __str__(self):
@@ -146,6 +179,22 @@ class Table(LayoutObject):
         # bulk_create skips save(), so services.py sets this itself.
         self.restaurant_id = self.floor.restaurant_id
         super().save(*args, **kwargs)
+
+
+class TablePhoto(models.Model):
+    # services.py allows at most MAX_TABLE_PHOTOS for each table.
+    table = models.ForeignKey(
+        Table, on_delete=models.CASCADE, related_name='photos'
+    )
+    image = models.ImageField(
+        upload_to=table_photo_path, validators=[validate_image_upload]
+    )
+
+    class Meta:
+        ordering = ['id']
+
+    def __str__(self):
+        return f'{self.table} photo {self.pk}'
 
 
 class FloorItem(LayoutObject):
@@ -158,6 +207,9 @@ class FloorItem(LayoutObject):
         STAGE = 'stage'
         WALL = 'wall'
         DOOR = 'door'
+        SOFA = 'sofa'
+        UMBRELLA = 'umbrella'
+        ENTRANCE = 'entrance'
 
     floor = models.ForeignKey(
         Floor, on_delete=models.CASCADE, related_name='items'
