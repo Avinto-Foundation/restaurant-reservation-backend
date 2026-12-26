@@ -35,11 +35,23 @@ class PublicRestaurantSerializer(serializers.ModelSerializer):
 
 
 class ManageRestaurantSerializer(PublicRestaurantSerializer):
-    """The manager's view: the same fields, plus is_published."""
+    """The manager's view: the same fields, plus what is published."""
+
+    layout_status = serializers.CharField(read_only=True)
+    layout_published_by = serializers.CharField(
+        source='layout_published_by.full_name', read_only=True, default=None
+    )
 
     class Meta(PublicRestaurantSerializer.Meta):
-        fields = ['id', *PublicRestaurantSerializer.Meta.fields, 'is_published']
-        read_only_fields = ['slug']
+        fields = [
+            'id',
+            *PublicRestaurantSerializer.Meta.fields,
+            'is_published',
+            'layout_status',
+            'layout_published_at',
+            'layout_published_by',
+        ]
+        read_only_fields = ['slug', 'layout_published_at']
 
 
 class StaffCreateSerializer(RegisterSerializer):

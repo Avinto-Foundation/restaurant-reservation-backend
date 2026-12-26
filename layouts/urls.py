@@ -26,6 +26,21 @@ urlpatterns = [
         views.ManageFloorDuplicateView.as_view(),
         name='manage-floor-duplicate',
     ),
+    path(
+        'manage/layout/publish/',
+        views.ManageLayoutPublishView.as_view(),
+        name='manage-layout-publish',
+    ),
+    path(
+        'manage/tables/<uuid:table_id>/photos/',
+        views.ManageTablePhotoCreateView.as_view(),
+        name='manage-table-photos',
+    ),
+    path(
+        'manage/tables/<uuid:table_id>/photos/<int:pk>/',
+        views.ManageTablePhotoDeleteView.as_view(),
+        name='manage-table-photo',
+    ),
     # Public
     path(
         'restaurants/<slug:slug>/floors/',

@@ -13,8 +13,16 @@ class RestaurantAdmin(admin.ModelAdmin):
     list_display = ('name', 'slug', 'timezone', 'is_published')
     list_filter = ('is_published',)
     search_fields = ('name', 'slug')
-    readonly_fields = ('slug',)
+    readonly_fields = ('slug', 'layout_published_at', 'layout_published_by')
     inlines = [RestaurantImageInline]
+
+    def save_model(self, request, obj, form, change):
+        # Write only what was edited, so an old page cannot undo a layout
+        # that was published in the meantime.
+        if change:
+            obj.save(update_fields=form.changed_data)
+        else:
+            super().save_model(request, obj, form, change)
 
 
 @admin.register(RestaurantImage)
