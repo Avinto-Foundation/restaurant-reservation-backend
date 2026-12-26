@@ -42,6 +42,11 @@ def env_list(name):
     ]
 
 
+def env_bool(name, default):
+    value = os.getenv(name, '').strip().lower() or default
+    return value in ('true', '1', 'yes')
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
@@ -50,7 +55,7 @@ SECRET_KEY = require_env('SECRET_KEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 # Off unless .env turns it on, so forgetting it is safe.
-DEBUG = os.getenv('DEBUG', 'False').strip().lower() in ('true', '1', 'yes')
+DEBUG = env_bool('DEBUG', 'false')
 
 # Comma-separated list, for example: localhost,127.0.0.1
 ALLOWED_HOSTS = env_list('ALLOWED_HOSTS')
@@ -141,8 +146,9 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
-    # How often one person may try to hold a table. See HoldThrottle.
-    'DEFAULT_THROTTLE_RATES': {'holds': '10/min'},
+    # How often one person may try to hold a table, or open a secure link.
+    # See bookings/throttles.py.
+    'DEFAULT_THROTTLE_RATES': {'holds': '10/min', 'links': '60/min'},
     # How many of our own proxies stand in front of the server. With 0, the
     # X-Forwarded-For header is ignored, because anybody can fake it.
     'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '').strip() or 0),
@@ -204,8 +210,34 @@ MEDIA_ROOT = BASE_DIR / 'media'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
+if DEBUG:
+    # Development: show emails in the terminal instead of sending them.
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.console.EmailBackend',
+        },
+    }
+else:
+    MAILERS = {
+        'default': {
+            'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
+            'OPTIONS': {
+                'host': os.getenv('SMTP_HOST', '').strip() or 'localhost',
+                'port': int(os.getenv('SMTP_PORT', '').strip() or 587),
+                'username': os.getenv('SMTP_USER', '').strip(),
+                'password': os.getenv('SMTP_PASSWORD', ''),
+                'use_tls': env_bool('SMTP_USE_TLS', 'true'),
+                # A slow mail server must not keep a guest waiting for long.
+                'timeout': 10,
+            },
+        },
+    }
+
+DEFAULT_FROM_EMAIL = (
+    os.getenv('DEFAULT_FROM_EMAIL', '').strip() or 'webmaster@localhost'
+)
+
+# The website that opens the secure links in emails.
+FRONTEND_URL = (
+    os.getenv('FRONTEND_URL', '').strip() or 'http://localhost:5173'
+).rstrip('/')
