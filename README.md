@@ -126,8 +126,9 @@ All paths start with `/api/v1/`.
 | `GET manage/staff/` | List active staff | Manager |
 | `POST manage/staff/` | Add staff: `email`, `full_name`, `password` | Manager |
 | `DELETE manage/staff/{id}/` | Remove staff; `id` is the user's id | Manager |
-| `GET restaurants/` | List published restaurants, 20 per page (`?page=2`) | Everyone |
+| `GET restaurants/` | List and [search](#searching) published restaurants, 20 per page (`?page=2`) | Everyone |
 | `GET restaurants/{slug}/` | Show one published restaurant | Everyone |
+| `GET cities/` | List the cities of published restaurants, such as `["Kathmandu", "Pokhara"]` | Everyone |
 
 Restaurant fields: only `name` is required.
 
@@ -135,6 +136,7 @@ Restaurant fields: only `name` is required.
 | --- | --- | --- |
 | `name` | | The `slug` is made from the first name and never changes |
 | `description` | Empty | |
+| `city`, `address`, `cuisine` | Empty | Short texts; `city` and `cuisine` are used by the search |
 | `logo` | Empty | A picture |
 | `primary_color`, `secondary_color` | `#1A2B3C`, `#FFFFFF` | Hex colours |
 | `timezone` | `Asia/Kathmandu` | |
@@ -149,6 +151,28 @@ here; see [Publishing the layout](#publishing-the-layout).
 - The API finds the restaurant from the logged-in user. An id from another
   restaurant gives 404.
 - A second `POST manage/restaurant/` gives 409.
+
+### Searching
+
+`GET restaurants/` accepts these filters. All are optional and they combine; an
+empty value counts as not sent. Capital letters do not matter.
+
+| Filter | Finds |
+| --- | --- |
+| `search` | A part of the name, cuisine or city |
+| `city` | The whole name of the city |
+| `date`, `time`, `party_size` | A free table, for example `?date=2027-03-01&time=19:30&party_size=2` |
+
+- Send `date`, `time` and `party_size` together, otherwise you get 400. A past
+  date or one more than 365 days ahead gives 400 too.
+- They leave out restaurants without a published layout, and those without a free
+  table for this party on that whole day.
+- `requested_time_available` says whether the asked time itself is free.
+- `available_times` has up to 3 free starting times of that date, the nearest to
+  the asked time first. Each has `time`, `starts_at` and `ends_at` on the
+  restaurant's clock. Times that have passed there are never offered.
+- Without these three, both fields are `null` and restaurants with a draft layout
+  are listed too.
 - Send pictures as `multipart/form-data`. They must be JPG, PNG or WebP and
   5 MB or smaller. The server gives each file a new random name.
 - Removing staff turns the account off instead of deleting it. Login and old

@@ -22,6 +22,11 @@ class Restaurant(models.Model):
     # Made once from the name. It never changes, so shared links keep working.
     slug = models.SlugField(max_length=120, unique=True, editable=False)
     description = models.TextField(blank=True, max_length=2000)
+    city = models.CharField(max_length=100, blank=True)
+    address = models.CharField(max_length=255, blank=True)
+    cuisine = models.CharField(
+        max_length=100, blank=True, help_text='For example: Nepali, Newari.'
+    )
     logo = models.ImageField(
         upload_to=logo_path, blank=True, validators=[validate_image_upload]
     )
@@ -104,6 +109,8 @@ class Restaurant(models.Model):
         return 'published' if self.layout_published_at else 'draft'
 
     def save(self, *args, **kwargs):
+        # "Pokhara " and "Pokhara" must be one city in the search.
+        self.city = ' '.join(self.city.split())
         if self.slug:
             return super().save(*args, **kwargs)
 

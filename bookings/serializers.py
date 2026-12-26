@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -9,6 +9,7 @@ from layouts.models import MAX_GUESTS, Table
 
 from .availability import ANY_TABLE, table_deposit
 from .models import Booking
+from .schedule import MAX_DAYS_AHEAD
 
 TIME_FORMAT = '%H:%M'
 
@@ -24,6 +25,47 @@ class SlotQuerySerializer(serializers.Serializer):
     date = serializers.DateField()
     time = serializers.TimeField(input_formats=[TIME_FORMAT], required=False)
     party_size = serializers.IntegerField(min_value=1, max_value=MAX_GUESTS)
+
+
+class SearchSerializer(SlotQuerySerializer):
+    """The filters of the restaurant list. All are optional."""
+
+    search = serializers.CharField(max_length=100, required=False)
+    city = serializers.CharField(max_length=100, required=False)
+    date = serializers.DateField(required=False)
+    party_size = serializers.IntegerField(
+        min_value=1, max_value=MAX_GUESTS, required=False
+    )
+
+    def to_internal_value(self, data):
+        # A form sends its empty fields too. They count as not sent.
+        return super().to_internal_value(
+            {name: value for name, value in data.items() if value.strip()}
+        )
+
+    def validate_date(self, value):
+        # The first and the last place on earth to see a new day. Each
+        # restaurant's own timezone is checked later, in get_slots.
+        now = timezone.now()
+        first = (now - timedelta(hours=12)).astimezone(UTC).date()
+        last = (now + timedelta(hours=14)).astimezone(UTC).date()
+        if value < first:
+            raise serializers.ValidationError('This date is in the past.')
+        if value > last + timedelta(days=MAX_DAYS_AHEAD):
+            raise serializers.ValidationError(
+                f'Choose a date at most {MAX_DAYS_AHEAD} days ahead.'
+            )
+        return value
+
+    def validate(self, attrs):
+        together = ('date', 'time', 'party_size')
+        missing = [name for name in together if name not in attrs]
+        if 0 < len(missing) < len(together):
+            message = 'Send date, time and party_size together.'
+            raise serializers.ValidationError(
+                {name: [message] for name in missing}
+            )
+        return attrs
 
 
 class TableChoiceField(serializers.CharField):

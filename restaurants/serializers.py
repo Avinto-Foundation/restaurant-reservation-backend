@@ -31,6 +31,9 @@ class PublicRestaurantSerializer(serializers.ModelSerializer):
             'name',
             'slug',
             'description',
+            'city',
+            'address',
+            'cuisine',
             'logo',
             'primary_color',
             'secondary_color',
@@ -38,6 +41,22 @@ class PublicRestaurantSerializer(serializers.ModelSerializer):
             'booking_minutes',
             'default_deposit',
             'images',
+        ]
+
+
+class RestaurantResultSerializer(PublicRestaurantSerializer):
+    """In the public list. Both fields are null without a date search."""
+
+    requested_time_available = serializers.BooleanField(
+        read_only=True, default=None
+    )
+    available_times = serializers.JSONField(read_only=True, default=None)
+
+    class Meta(PublicRestaurantSerializer.Meta):
+        fields = [
+            *PublicRestaurantSerializer.Meta.fields,
+            'requested_time_available',
+            'available_times',
         ]
 
 

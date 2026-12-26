@@ -10,9 +10,9 @@ class RestaurantImageInline(admin.TabularInline):
 
 @admin.register(Restaurant)
 class RestaurantAdmin(admin.ModelAdmin):
-    list_display = ('name', 'slug', 'timezone', 'is_published')
+    list_display = ('name', 'slug', 'city', 'timezone', 'is_published')
     list_filter = ('is_published',)
-    search_fields = ('name', 'slug')
+    search_fields = ('name', 'slug', 'city')
     readonly_fields = ('slug', 'layout_published_at', 'layout_published_by')
     inlines = [RestaurantImageInline]
 
