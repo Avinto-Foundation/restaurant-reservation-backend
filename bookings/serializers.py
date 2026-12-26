@@ -1,6 +1,8 @@
+from datetime import timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from django.utils import timezone
 from rest_framework import serializers
 
 from layouts.models import MAX_GUESTS, Table
@@ -24,15 +26,11 @@ class SlotQuerySerializer(serializers.Serializer):
     party_size = serializers.IntegerField(min_value=1, max_value=MAX_GUESTS)
 
 
-class HoldSerializer(SlotQuerySerializer):
-    time = serializers.TimeField(input_formats=[TIME_FORMAT])
-    table = serializers.CharField(max_length=40)
-    # The token of this person's earlier hold, which the new one replaces.
-    hold_token = serializers.CharField(
-        max_length=100, required=False, allow_blank=True, default=''
-    )
+class TableChoiceField(serializers.CharField):
+    """The id of a table, or "any"."""
 
-    def validate_table(self, value):
+    def to_internal_value(self, data):
+        value = super().to_internal_value(data)
         if value == ANY_TABLE:
             return value
         try:
@@ -41,6 +39,15 @@ class HoldSerializer(SlotQuerySerializer):
             raise serializers.ValidationError(
                 f'Send the id of a table, or "{ANY_TABLE}".'
             )
+
+
+class HoldSerializer(SlotQuerySerializer):
+    time = serializers.TimeField(input_formats=[TIME_FORMAT])
+    table = TableChoiceField()
+    # The token of this person's earlier hold, which the new one replaces.
+    hold_token = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, default=''
+    )
 
 
 class HoldTokenSerializer(serializers.Serializer):
@@ -99,6 +106,7 @@ class BookingSerializer(serializers.ModelSerializer):
         model = Booking
         fields = [
             'reference',
+            'version',
             'status',
             'restaurant',
             'table',
@@ -107,6 +115,9 @@ class BookingSerializer(serializers.ModelSerializer):
             'starts_at',
             'ends_at',
             'deposit',
+            'max_refund_percent',
+            'refund_due',
+            'cancel_reason',
             'hold_expires_at',
             'hold_extended',
             'contact_name',
@@ -121,3 +132,117 @@ class BookingSerializer(serializers.ModelSerializer):
 
     def get_ends_at(self, booking):
         return local(booking.ends_at, booking.restaurant)
+
+
+class TeamBookingSerializer(BookingSerializer):
+    """For the restaurant. A walk-in has the kind walk_in."""
+
+    class Meta(BookingSerializer.Meta):
+        fields = ['kind', *BookingSerializer.Meta.fields]
+        read_only_fields = fields
+
+
+class BlockSerializer(BookingSerializer):
+    reason = serializers.CharField(source='notes')
+
+    class Meta(BookingSerializer.Meta):
+        fields = [
+            'reference',
+            'version',
+            'status',
+            'table',
+            'table_number',
+            'starts_at',
+            'ends_at',
+            'reason',
+        ]
+        read_only_fields = fields
+
+
+# What people send to manage a booking
+
+
+class VersionSerializer(serializers.Serializer):
+    """The version of the booking that this person has on the screen."""
+
+    version = serializers.IntegerField(min_value=1)
+
+
+class ChangePreviewSerializer(serializers.Serializer):
+    """Send only what should change."""
+
+    table = TableChoiceField(required=False)
+    date = serializers.DateField(required=False)
+    time = serializers.TimeField(input_formats=[TIME_FORMAT], required=False)
+    party_size = serializers.IntegerField(
+        min_value=1, max_value=MAX_GUESTS, required=False
+    )
+
+
+class ChangeSerializer(VersionSerializer, ChangePreviewSerializer):
+    # From the preview. It proves that the guest has seen the refund rule.
+    max_refund_percent = serializers.IntegerField(min_value=0, max_value=100)
+
+
+class CancelSerializer(VersionSerializer):
+    # From the preview, for the same reason.
+    refund_amount = serializers.DecimalField(
+        max_digits=10, decimal_places=2, min_value=0
+    )
+
+
+class TeamCancelSerializer(VersionSerializer):
+    reason = serializers.CharField(max_length=500)
+
+
+class DaySerializer(serializers.Serializer):
+    date = serializers.DateField(required=False)
+
+    def validate_date(self, value):
+        if not 2000 <= value.year <= 2100:
+            raise serializers.ValidationError('Send a year from 2000 to 2100.')
+        return value
+
+
+class WalkInSerializer(serializers.ModelSerializer):
+    table = serializers.UUIDField()
+    party_size = serializers.IntegerField(min_value=1, max_value=MAX_GUESTS)
+    minutes = serializers.IntegerField(
+        min_value=5, max_value=720, required=False
+    )
+
+    class Meta:
+        model = Booking
+        fields = [
+            'table',
+            'party_size',
+            'minutes',
+            'contact_name',
+            'contact_phone',
+            'notes',
+        ]
+
+
+class BlockCreateSerializer(serializers.Serializer):
+    """Times without an offset are on the restaurant's clock."""
+
+    table = serializers.UUIDField()
+    starts_at = serializers.DateTimeField(required=False)
+    ends_at = serializers.DateTimeField()
+    reason = serializers.CharField(
+        max_length=500, required=False, allow_blank=True
+    )
+
+    def get_fields(self):
+        fields = super().get_fields()
+        zone = ZoneInfo(self.context['restaurant'].timezone)
+        for name in ('starts_at', 'ends_at'):
+            fields[name].timezone = zone
+        return fields
+
+    def validate_ends_at(self, value):
+        if value > timezone.now() + timedelta(days=365):
+            raise serializers.ValidationError(
+                'A block can end at most 365 days from now.'
+            )
+        return value

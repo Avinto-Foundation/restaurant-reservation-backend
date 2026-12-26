@@ -11,8 +11,9 @@ Each user has one role: guest, manager or staff. Each manager has one
 restaurant. The React frontend lives in a separate repository.
 
 > Built so far: user accounts, login, restaurant profiles, staff accounts, floor
-> plans, availability, table holds and bookings without a deposit. Payment and
-> cancelling are not built yet.
+> plans, availability, table holds, bookings without a deposit, changing and
+> cancelling, staff actions and emails. Payment is not built yet, so refunds are
+> only saved as an amount due.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
 PostgreSQL, Pillow (checks uploaded pictures), pytest
@@ -316,7 +317,9 @@ be deleted there either, and neither can the restaurant. Photos still can.
 - Without opening hours, a restaurant has no slots.
 - A party size without a dining time uses the restaurant's `booking_minutes`,
   which the answer also shows. Change it with `PATCH manage/restaurant/`.
-- The refund hours are only stored for now.
+- Refunds: full **above** `full_refund_hours`, half from there down to
+  `half_refund_hours`, and nothing after. With 24 and 4, exactly 24 hours before
+  and exactly 4 hours before both give half.
 
 ## Booking endpoints
 
@@ -364,8 +367,88 @@ layout are both published.
 - Sending the same checkout again returns the same booking and changes nothing.
 - An expired hold gives 409 with `code` `hold_expired`.
 
-PostgreSQL itself refuses two active bookings that overlap on one table, with
-the turnover time included.
+PostgreSQL itself refuses two active bookings or blocks that overlap on one
+table, with the turnover time included.
+
+## Managing a booking
+
+A guest can use their account or the secure link from an email. Both have the
+same actions:
+
+| Method and path | Send | What it does |
+| --- | --- | --- |
+| `GET my/bookings/` | | Your bookings, 20 per page. Account only |
+| `GET {booking}/` | | Show the booking |
+| `POST {booking}/change-preview/` | Any of `table`, `date`, `time`, `party_size` | Show the new place and the refund limit. Saves nothing |
+| `POST {booking}/change/` | The same, plus `version` and `max_refund_percent` | Change it |
+| `GET {booking}/cancel-preview/` | | Show the refund. Saves nothing |
+| `POST {booking}/cancel/` | `version`, `refund_amount` | Cancel it |
+
+`{booking}` is `my/bookings/{reference}` with a login, or
+`booking-links/{token}` without one.
+
+- **The link opens only its own booking.** The token is signed with `SECRET_KEY`;
+  a changed one gives 404. It stops working 30 days after the visit. Emails link
+  to `{FRONTEND_URL}/bookings/link/{token}`, a page of the frontend.
+- **Send the `version` you loaded.** If somebody changed the booking since, you
+  get 409 with `code` `stale` and the latest state in `booking`.
+- **Show the preview first**, and send back its `max_refund_percent` or
+  `refund_amount`. If it is not the same any more, you get 409 with `code`
+  `refund_changed` and the new `preview`.
+- **Moving never increases the refund.** Each change by the guest saves the refund
+  percentage of that moment as the maximum. A later cancellation pays the lower
+  of that and the normal rule. `refund_message` in the preview explains it.
+- The deposit never changes. If the new place is not free, the booking stays
+  exactly as it was and you get 409 with `code` `table_taken`.
+- Only confirmed bookings can change, and only before they start. A booking keeps
+  the refund hours that the restaurant had when it was made.
+
+## Staff and manager actions
+
+All paths start with `/api/v1/manage/`. Everybody sees only their own restaurant;
+a booking of another one gives 404.
+
+| Method and path | Send | What it does |
+| --- | --- | --- |
+| `GET bookings/` | Optional `?date=2027-03-01` | Bookings of that day, today by default |
+| `GET floor-state/` | | Every table: `free`, `reserved_soon`, `seated` or `blocked` |
+| `POST bookings/{reference}/seat/` | `version` | From 60 minutes before the start until the end |
+| `POST bookings/{reference}/complete/` | `version` | The guests have left; the table is free |
+| `POST bookings/{reference}/no-show/` | `version` | From 15 minutes after the start |
+| `POST bookings/{reference}/cancel/` | `version`, `reason` | Always a full refund |
+| `POST walk-ins/` | `table`, `party_size`, optional `minutes`, `contact_name`, `contact_phone`, `notes` | Seat people now |
+| `GET blocks/` | Optional `?date=` | Blocks that start on that day |
+| `POST blocks/` | `table`, `ends_at`, optional `starts_at` and `reason` | Block a table, from now by default |
+| `POST blocks/{reference}/unblock/` | `version` | Free it again |
+
+- `reserved_soon` means that a booking or hold starts within 60 minutes.
+- Block times without an offset are on the restaurant's clock.
+- A walk-in or block that would overlap a booking gives 409 with `taken_from`, the
+  start of what is in the way. Send fewer `minutes` for a short walk-in.
+- Allowed status changes are in `bookings/changes.py`. Any other gives 409 with
+  `code` `invalid_status`.
+- Every change is kept in **Booking events** in the admin site: who, what and
+  when. Nobody can edit or delete them there.
+
+## Emails
+
+Guests get an email when a booking is confirmed, changed or cancelled. It is sent
+after the change is saved, so a failed email never undoes anything; the server
+log shows it.
+
+With `DEBUG=True` emails are only shown in the terminal. Otherwise they go to the
+`SMTP_*` server in `.env`.
+
+Send the 24-hour reminders with this command. Let a scheduler run it every few
+minutes:
+
+```powershell
+python manage.py send_reminders
+```
+
+Each booking gets one reminder, also when two commands run at once. Moving a
+booking to another time gives it a new one. Bookings made less than 24 hours
+before get none.
 
 ## Run the tests
 
@@ -382,4 +465,7 @@ pytest
 | `ALLOWED_HOSTS` | Host names the site may use, separated by commas | When `DEBUG` is `False` |
 | `CORS_ALLOWED_ORIGINS` | Frontend addresses that may call the API, separated by commas | For the frontend |
 | `NUM_PROXIES` | Your own proxies in front of the server, so the rate limit sees the real IP address | No (default `0`) |
+| `FRONTEND_URL` | The website that opens the links in emails | On a live server (default `http://localhost:5173`) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | Mail server | When `DEBUG` is `False` |
+| `DEFAULT_FROM_EMAIL` | Sender of the emails | When `DEBUG` is `False` |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

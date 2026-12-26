@@ -13,9 +13,7 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
 from rest_framework.exceptions import (
-    APIException,
     NotFound,
     PermissionDenied,
     ValidationError,
@@ -23,6 +21,7 @@ from rest_framework.exceptions import (
 
 from layouts.models import Table
 
+from . import emails
 from .availability import (
     ANY_TABLE,
     active_bookings,
@@ -31,6 +30,13 @@ from .availability import (
     overlapping,
     similar_tables,
     table_deposit,
+)
+from .changes import (
+    SYSTEM,
+    Actor,
+    ActorKind,
+    BookingConflict,
+    change,
 )
 from .models import Booking
 from .schedule import find_slot
@@ -47,18 +53,8 @@ REFERENCE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 Status = Booking.Status
 
 
-class BookingConflict(APIException):
-    """A 409 answer with a code that the frontend can check."""
-
-    status_code = status.HTTP_409_CONFLICT
-
-    def __init__(self, message, code, **extra):
-        super().__init__(message, code)
-        self.detail = {'detail': message, 'code': code, **extra}
-
-
 class TableTaken(Exception):
-    """Only used in this file. create_hold turns it into a 409."""
+    """Never reaches the views. It becomes a 409 with useful details."""
 
 
 def table_taken_answer(message, tables, restaurant):
@@ -83,6 +79,18 @@ def hash_token(token):
 def new_reference():
     code = ''.join(secrets.choice(REFERENCE_LETTERS) for _ in range(4))
     return f'SWT-{code}'
+
+
+def expire_late(bookings):
+    """The constraint cannot look at the clock, so late holds get marked.
+
+    Lock the tables of these bookings first.
+    """
+    late = bookings.filter(
+        status__in=Booking.TEMPORARY, hold_expires_at__lte=timezone.now()
+    )
+    for booking in late:
+        change(booking, SYSTEM, 'expired', status=Status.EXPIRED)
 
 
 def lock_tables(table_ids):
@@ -180,11 +188,15 @@ def hold_table(table, slot, party_size, user, old_token):
     lock_tables({table.pk, *previous.values_list('table_id', flat=True)})
 
     now = timezone.now()  # After waiting for the locks, not before.
-    # The constraint cannot look at the clock, so old holds must be marked.
-    expired = Q(status__in=Booking.TEMPORARY, hold_expires_at__lte=now)
-    Booking.objects.filter(expired, table=table).update(status=Status.EXPIRED)
-    previous.filter(expired).update(status=Status.EXPIRED)
-    previous.update(status=Status.RELEASED)
+    expire_late(Booking.objects.filter(table=table))
+    expire_late(previous)
+    for booking in previous:
+        change(
+            booking,
+            Actor(ActorKind.GUEST, user),
+            'released',
+            status=Status.RELEASED,
+        )
 
     if overlapping(
         active_bookings(table.bookings), slot.starts_at, slot.blocked_until
@@ -204,9 +216,16 @@ def hold_table(table, slot, party_size, user, old_token):
         hold_expires_at=now + HOLD_TIME,
         hold_token_hash=hash_token(token),
         deposit=table_deposit(table, restaurant),
+        full_refund_hours=restaurant.full_refund_hours,
+        half_refund_hours=restaurant.half_refund_hours,
     )
     save_with_reference(booking)
     return booking, token
+
+
+def is_overlap_error(error):
+    name = error.__cause__.diag.constraint_name
+    return name == 'no_overlapping_bookings'
 
 
 def save_with_reference(booking):
@@ -218,8 +237,7 @@ def save_with_reference(booking):
                 booking.save(force_insert=True)
             return
         except IntegrityError as error:
-            constraint = error.__cause__.diag.constraint_name
-            if constraint == 'no_overlapping_bookings':
+            if is_overlap_error(error):
                 raise TableTaken from error
             if not Booking.objects.filter(reference=booking.reference).exists():
                 raise
@@ -227,6 +245,25 @@ def save_with_reference(booking):
 
 
 # Using a hold
+
+
+def lock_and_read(bookings, also_lock=(), missing='No such booking.'):
+    """Lock the only booking in this queryset, and its table, and return it.
+
+    Tables always come first, so two requests cannot wait for each other.
+    """
+    booking = bookings.first()
+    if booking is not None:
+        lock_tables({booking.table_id, *also_lock})
+        # Read it again: it may have changed while we waited for the table.
+        booking = (
+            bookings.select_for_update(of=('self',))
+            .select_related('table', 'restaurant')
+            .first()
+        )
+    if booking is None:
+        raise NotFound(missing)
+    return booking
 
 
 def lock_booking(reference, token):
@@ -238,15 +275,8 @@ def lock_booking(reference, token):
     bookings = Booking.objects.filter(
         reference=reference, hold_token_hash=hash_token(token)
     )
-    booking = bookings.first()
-    if booking is None:
-        raise NotFound('No hold matches this reference and token.')
-    lock_tables([booking.table_id])
-    # Read it again: it may have changed while we waited for the table.
-    return (
-        bookings.select_for_update(of=('self',))
-        .select_related('table', 'restaurant')
-        .get()
+    return lock_and_read(
+        bookings, missing='No hold matches this reference and token.'
     )
 
 
@@ -276,10 +306,13 @@ def extend_hold(reference, token):
         raise BookingConflict(
             'A hold can be extended only once.', 'already_extended'
         )
-    booking.hold_expires_at += EXTRA_TIME
-    booking.hold_extended = True
-    booking.save(update_fields=['hold_expires_at', 'hold_extended'])
-    return booking
+    return change(
+        booking,
+        Actor(ActorKind.GUEST),
+        'extended',
+        hold_expires_at=booking.hold_expires_at + EXTRA_TIME,
+        hold_extended=True,
+    )
 
 
 @transaction.atomic
@@ -288,8 +321,12 @@ def release_hold(reference, token):
     if booking.status == Status.RELEASED:
         return  # The same request again. The table is already free.
     check_is_held(booking)
-    booking.status = Status.RELEASED
-    booking.save(update_fields=['status'])
+    change(
+        booking,
+        Actor(ActorKind.GUEST),
+        'released',
+        status=Status.RELEASED,
+    )
 
 
 @transaction.atomic
@@ -303,16 +340,25 @@ def checkout(reference, token, user, contact):
         return booking  # The same request again.
     check_is_held(booking)
 
-    for field, value in contact.items():
-        setattr(booking, field, value)
-    booking.user = user
+    actor = Actor(ActorKind.GUEST, user)
     if booking.deposit > 0:
-        booking.status = Status.PENDING_PAYMENT
-        booking.hold_expires_at = booking.created_at + CHECKOUT_TIME
-    else:
-        booking.status = Status.CONFIRMED
-        booking.hold_expires_at = None
-    booking.save(
-        update_fields=['user', 'status', 'hold_expires_at', *contact]
+        return change(
+            booking,
+            actor,
+            'checkout',
+            user=user,
+            status=Status.PENDING_PAYMENT,
+            hold_expires_at=booking.created_at + CHECKOUT_TIME,
+            **contact,
+        )
+    change(
+        booking,
+        actor,
+        'confirmed',
+        user=user,
+        status=Status.CONFIRMED,
+        hold_expires_at=None,
+        **contact,
     )
+    emails.send_after_commit(booking, emails.CONFIRMED)
     return booking

@@ -59,7 +59,7 @@ class Restaurant(models.Model):
     full_refund_hours = models.PositiveSmallIntegerField(
         default=24,
         validators=[MaxValueValidator(720)],
-        help_text='Cancel at least this many hours before for a full refund.',
+        help_text='Cancel more than this many hours before for a full refund.',
     )
     half_refund_hours = models.PositiveSmallIntegerField(
         default=4,

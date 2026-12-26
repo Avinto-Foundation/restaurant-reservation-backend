@@ -108,7 +108,7 @@ def free_tables(restaurant, slot, party_size, ignore=()):
     )
 
 
-def similar_tables(wanted, restaurant, slot, party_size):
+def similar_tables(wanted, restaurant, slot, party_size, ignore=()):
     """Up to three free tables, those most like the wanted one first."""
 
     def difference(table):
@@ -122,7 +122,7 @@ def similar_tables(wanted, restaurant, slot, party_size):
 
     tables = [
         table
-        for table in free_tables(restaurant, slot, party_size)
+        for table in free_tables(restaurant, slot, party_size, ignore)
         if table.pk != wanted.pk
     ]
     return sorted(tables, key=difference)[:MAX_ALTERNATIVES]

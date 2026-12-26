@@ -12,3 +12,9 @@ class HoldThrottle(SimpleRateThrottle):
         else:
             person = f'ip-{self.get_ident(request)}'
         return self.cache_format % {'scope': self.scope, 'ident': person}
+
+
+class LinkThrottle(HoldThrottle):
+    """Slows down anybody who tries to guess a secure link."""
+
+    scope = 'links'
