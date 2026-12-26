@@ -12,6 +12,11 @@ urlpatterns = [
         name='manage-restaurant',
     ),
     path(
+        'manage/booking-settings/',
+        views.ManageBookingSettingsView.as_view(),
+        name='manage-booking-settings',
+    ),
+    path(
         'manage/restaurant/images/',
         views.ManageImageCreateView.as_view(),
         name='manage-images',

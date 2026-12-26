@@ -9,6 +9,11 @@ from django.db import models
 from django.db.models.functions import Lower
 from django.utils import timezone
 
+validate_phone = RegexValidator(
+    r'^\+?[0-9][0-9 -]{5,18}$',
+    'Enter a valid phone number, for example +977 9812345678.',
+)
+
 
 class UserManager(BaseUserManager):
     """Creates users with an email instead of a username."""
@@ -50,12 +55,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     phone = models.CharField(
         max_length=20,
         blank=True,
-        validators=[
-            RegexValidator(
-                r'^\+?[0-9][0-9 -]{5,18}$',
-                'Enter a valid phone number, for example +977 9812345678.',
-            )
-        ],
+        validators=[validate_phone],
     )
     role = models.CharField(
         max_length=10, choices=Role.choices, default=Role.GUEST

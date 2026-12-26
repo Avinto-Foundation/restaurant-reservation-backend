@@ -11,6 +11,7 @@ from accounts.serializers import UserSerializer
 from .models import Membership, Restaurant
 from .permissions import IsManager
 from .serializers import (
+    BookingSettingsSerializer,
     ManageRestaurantSerializer,
     PublicRestaurantSerializer,
     RestaurantImageSerializer,
@@ -80,6 +81,14 @@ class ManageRestaurantView(
         Membership.objects.create(
             user=user, restaurant=restaurant, role=User.Role.MANAGER
         )
+
+
+class ManageBookingSettingsView(ManagerMixin, generics.RetrieveUpdateAPIView):
+    serializer_class = BookingSettingsSerializer
+    http_method_names = ['get', 'put', 'head', 'options']
+
+    def get_object(self):
+        return self.get_restaurant()
 
 
 class ManageImageCreateView(ManagerMixin, generics.CreateAPIView):

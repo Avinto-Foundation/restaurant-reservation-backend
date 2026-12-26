@@ -1135,7 +1135,7 @@ def test_admin_edit_with_old_data_cannot_undo_publishing(restaurant):
 
 @pytest.mark.django_db(transaction=True)
 def test_migration_keeps_old_seats_as_max_guests():
-    old = [('layouts', '0001_initial')]
+    old = [('layouts', '0001_initial'), ('restaurants', '0001_initial')]
     newest = MigrationExecutor(connection).loader.graph.leaf_nodes()
     try:
         MigrationExecutor(connection).migrate(old)
