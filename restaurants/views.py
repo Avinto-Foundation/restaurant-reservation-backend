@@ -1,12 +1,16 @@
 from django.db import transaction
-from django.db.models import Max
+from django.db.models import Max, Q
 from rest_framework import generics, mixins, status
 from rest_framework.exceptions import APIException, NotFound
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from accounts.models import User
 from accounts.serializers import UserSerializer
+from bookings.search import with_free_tables
+from bookings.serializers import SearchSerializer
 
 from .models import Membership, Restaurant
 from .permissions import IsManager
@@ -15,6 +19,7 @@ from .serializers import (
     ManageRestaurantSerializer,
     PublicRestaurantSerializer,
     RestaurantImageSerializer,
+    RestaurantResultSerializer,
     StaffCreateSerializer,
 )
 
@@ -152,7 +157,48 @@ class PublicRestaurantMixin:
 
 
 class PublicRestaurantListView(PublicRestaurantMixin, generics.ListAPIView):
+    serializer_class = RestaurantResultSerializer
     pagination_class = PublicPagination
+
+    def get_queryset(self):
+        filters = SearchSerializer(data=self.request.query_params.dict())
+        filters.is_valid(raise_exception=True)
+        wanted = filters.validated_data
+
+        restaurants = super().get_queryset()
+        if 'search' in wanted:
+            text = wanted['search']
+            restaurants = restaurants.filter(
+                Q(name__icontains=text)
+                | Q(cuisine__icontains=text)
+                | Q(city__icontains=text)
+            )
+        if 'city' in wanted:
+            city = ' '.join(wanted['city'].split())
+            restaurants = restaurants.filter(city__iexact=city)
+        if 'date' in wanted:
+            return with_free_tables(
+                restaurants,
+                wanted['date'],
+                wanted['time'],
+                wanted['party_size'],
+            )
+        return restaurants
+
+
+class CityListView(APIView):
+    """The cities of all public restaurants, each one once."""
+
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        names = Restaurant.objects.filter(is_published=True).exclude(city='')
+        cities = {}
+        # "Pokhara" sorts before "pokhara", so the capital letter wins.
+        for name in sorted(set(names.values_list('city', flat=True))):
+            cities.setdefault(name.casefold(), name)
+        return Response([cities[key] for key in sorted(cities)])
 
 
 class PublicRestaurantDetailView(

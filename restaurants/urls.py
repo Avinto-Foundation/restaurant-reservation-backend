@@ -37,6 +37,7 @@ urlpatterns = [
         name='manage-staff',
     ),
     # Public
+    path('cities/', views.CityListView.as_view(), name='cities'),
     path(
         'restaurants/',
         views.PublicRestaurantListView.as_view(),

@@ -57,22 +57,27 @@ def slot_has_table(slot, tables, bookings):
     return any(table.pk not in busy for table in tables)
 
 
-def day_availability(restaurant, slots, party_size):
-    """Return pairs of a slot and whether it has a free, suitable table."""
+def day_availability(
+    restaurant, slots, party_size, *, tables=None, bookings=None
+):
+    """Return pairs of a slot and whether it has a free, suitable table.
+
+    The search sends the restaurant's tables and active bookings, because it
+    loads those of many restaurants together. Otherwise they are loaded here.
+    """
     if not slots:
         return []
-    tables = [
-        table
-        for table in load_tables(restaurant)
-        if is_suitable(table, party_size)
-    ]
-    bookings = list(
-        overlapping(
-            active_bookings(restaurant.bookings),
-            slots[0].starts_at,
-            max(slot.blocked_until for slot in slots),
+    if tables is None:
+        tables = load_tables(restaurant)
+    if bookings is None:
+        bookings = list(
+            overlapping(
+                active_bookings(restaurant.bookings),
+                slots[0].starts_at,
+                max(slot.blocked_until for slot in slots),
+            )
         )
-    )
+    tables = [table for table in tables if is_suitable(table, party_size)]
     return [(slot, slot_has_table(slot, tables, bookings)) for slot in slots]
 
 
