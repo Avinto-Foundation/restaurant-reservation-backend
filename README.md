@@ -10,8 +10,9 @@ that serves many restaurants.
 Each user has one role: guest, manager or staff. Each manager has one
 restaurant. The React frontend lives in a separate repository.
 
-> Built so far: user accounts, login, restaurant profiles, staff accounts and
-> floor plans. Bookings are the goal and are not built yet.
+> Built so far: user accounts, login, restaurant profiles, staff accounts, floor
+> plans, availability, table holds and bookings without a deposit. Payment and
+> cancelling are not built yet.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
 PostgreSQL, Pillow (checks uploaded pictures), pytest
@@ -46,6 +47,11 @@ You need Python 3.12 or newer, Git, and a running PostgreSQL server.
 4. Create an empty PostgreSQL database and a user that can access it, using
    pgAdmin or `psql`. To run the tests, this user also needs the
    **Create databases** permission, because pytest makes a temporary database.
+
+   `migrate` turns on the PostgreSQL extension `btree_gist`. The user needs the
+   **CREATE** permission on the database for that. If `migrate` says
+   `permission denied to create extension`, run
+   `CREATE EXTENSION btree_gist;` once as the `postgres` user.
 
 5. Create your own `.env` file:
 
@@ -283,6 +289,84 @@ In the admin site, floor plans can be viewed and deleted but not edited, because
 an edit there would skip these checks. After the layout is published they cannot
 be deleted there either, and neither can the restaurant. Photos still can.
 
+## Booking settings
+
+`GET` and `PUT` `/api/v1/manage/booking-settings/`, for the manager only.
+
+```json
+{
+  "opening_hours": [
+    {"weekday": 0, "opens_at": "11:00", "closes_at": "15:00"},
+    {"weekday": 0, "opens_at": "18:00", "closes_at": "01:00"}
+  ],
+  "slot_minutes": 30,
+  "dining_times": [{"min_guests": 1, "max_guests": 2, "minutes": 90}],
+  "turnover_minutes": 15,
+  "full_refund_hours": 24,
+  "half_refund_hours": 4
+}
+```
+
+- **Send everything.** `PUT` replaces both lists. New values change new bookings
+  only.
+- `weekday` is 0 for Monday to 6 for Sunday. A day can have several periods, but
+  periods cannot overlap.
+- A closing time that is not after the opening time is on the next day, so
+  `18:00` to `01:00` closes after midnight. `00:00` to `00:00` is the whole day.
+- Without opening hours, a restaurant has no slots.
+- A party size without a dining time uses the restaurant's `booking_minutes`,
+  which the answer also shows. Change it with `PATCH manage/restaurant/`.
+- The refund hours are only stored for now.
+
+## Booking endpoints
+
+All paths start with `/api/v1/`. They give 404 unless the restaurant and its
+layout are both published.
+
+| Method and path | Send | Login needed |
+| --- | --- | --- |
+| `GET restaurants/{slug}/availability/` | `?date=2027-03-01&party_size=2`, optional `&time=19:00` | No |
+| `POST restaurants/{slug}/holds/` | `table`, `date`, `time`, `party_size`, optional `hold_token` | No |
+| `POST bookings/{reference}/extend/` | `hold_token` | No |
+| `POST bookings/{reference}/release/` | `hold_token` | No |
+| `POST bookings/{reference}/checkout/` | `hold_token`, `contact_name`, `contact_email`, `contact_phone`, optional `notes` | Yes |
+
+### Availability
+
+- `date` and `time` are in the restaurant's timezone and are the real calendar
+  date: 00:30 after a Friday evening is on Saturday.
+- `slots` lists the starting times that are not in the past, up to 365 days
+  ahead. The meal must end before closing time; the turnover may run later.
+- `tables` is `null` until you send a `time`. Each table's `state` is
+  `available`, `held`, `booked` or `unsuitable` (wrong party size). It never says
+  who has the table. A time that is not a slot gives an empty list.
+
+### Holds
+
+- `table` is a table id, or `"any"` for the smallest suitable free table.
+- A hold lasts 3 minutes and can be extended once by 3 minutes.
+- **Keep the `hold_token` from the answer.** It is sent only this once and the
+  server stores only a hash. A wrong token gives 404.
+- One hold per guest per restaurant: a new hold releases the old one. A guest
+  with a login is recognised by account. **Without a login, send the old
+  `hold_token` with the new request**, otherwise the old hold just runs out. If
+  the new hold fails, the old one stays.
+- A taken table gives 409 with `code` `table_taken` and `alternatives`, up to
+  three similar free tables.
+- More than 10 tries in a minute give 429. They are counted per account, or per
+  IP address without a login. Each server process counts for itself; use a shared
+  cache, such as Redis, when you run several.
+
+### Checkout
+
+- Without a deposit the booking becomes `confirmed`. With one it becomes
+  `pending_payment` until 10 minutes after the hold was made.
+- Sending the same checkout again returns the same booking and changes nothing.
+- An expired hold gives 409 with `code` `hold_expired`.
+
+PostgreSQL itself refuses two active bookings that overlap on one table, with
+the turnover time included.
+
 ## Run the tests
 
 ```powershell
@@ -297,4 +381,5 @@ pytest
 | `DEBUG` | Shows detailed errors; use only in development | No (default `False`) |
 | `ALLOWED_HOSTS` | Host names the site may use, separated by commas | When `DEBUG` is `False` |
 | `CORS_ALLOWED_ORIGINS` | Frontend addresses that may call the API, separated by commas | For the frontend |
+| `NUM_PROXIES` | Your own proxies in front of the server, so the rate limit sees the real IP address | No (default `0`) |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

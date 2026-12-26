@@ -45,6 +45,27 @@ class Restaurant(models.Model):
         default=Decimal('0'),
         validators=[MinValueValidator(Decimal('0'))],
     )
+    # Booking rules. New values change new bookings only.
+    slot_minutes = models.PositiveSmallIntegerField(
+        default=30,
+        validators=[MinValueValidator(5), MaxValueValidator(240)],
+        help_text='Minutes between two possible starting times.',
+    )
+    turnover_minutes = models.PositiveSmallIntegerField(
+        default=15,
+        validators=[MaxValueValidator(240)],
+        help_text='Minutes to clean a table before the next booking.',
+    )
+    full_refund_hours = models.PositiveSmallIntegerField(
+        default=24,
+        validators=[MaxValueValidator(720)],
+        help_text='Cancel at least this many hours before for a full refund.',
+    )
+    half_refund_hours = models.PositiveSmallIntegerField(
+        default=4,
+        validators=[MaxValueValidator(720)],
+        help_text='Cancel at least this many hours before for half back.',
+    )
     is_published = models.BooleanField(
         default=False, help_text='Only published restaurants are public.'
     )
@@ -63,6 +84,17 @@ class Restaurant(models.Model):
 
     class Meta:
         ordering = ['name', 'id']
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    half_refund_hours__lte=models.F('full_refund_hours')
+                ),
+                name='half_refund_not_before_full_refund',
+                violation_error_message=(
+                    'Half refund hours cannot be more than full refund hours.'
+                ),
+            ),
+        ]
 
     def __str__(self):
         return self.name
@@ -96,6 +128,61 @@ class Restaurant(models.Model):
             slug = f'{base}-{number}'
             number += 1
         return slug
+
+
+class OpeningPeriod(models.Model):
+    """One opening period, in the restaurant's own time.
+
+    A day can have several. A closing time that is not after the opening time
+    is on the next day, so 18:00 to 01:00 closes after midnight.
+    """
+
+    class Weekday(models.IntegerChoices):
+        MONDAY = 0
+        TUESDAY = 1
+        WEDNESDAY = 2
+        THURSDAY = 3
+        FRIDAY = 4
+        SATURDAY = 5
+        SUNDAY = 6
+
+    restaurant = models.ForeignKey(
+        Restaurant, on_delete=models.CASCADE, related_name='opening_periods'
+    )
+    # The day it opens, also when it closes after midnight.
+    weekday = models.PositiveSmallIntegerField(choices=Weekday.choices)
+    opens_at = models.TimeField()
+    closes_at = models.TimeField()
+
+    class Meta:
+        ordering = ['weekday', 'opens_at']
+
+    def __str__(self):
+        return (
+            f'{self.get_weekday_display()} '
+            f'{self.opens_at:%H:%M} to {self.closes_at:%H:%M}'
+        )
+
+    @property
+    def closes_next_day(self):
+        return self.closes_at <= self.opens_at
+
+
+class DiningTime(models.Model):
+    """How long groups of some sizes stay. Others use booking_minutes."""
+
+    restaurant = models.ForeignKey(
+        Restaurant, on_delete=models.CASCADE, related_name='dining_times'
+    )
+    min_guests = models.PositiveSmallIntegerField()
+    max_guests = models.PositiveSmallIntegerField()
+    minutes = models.PositiveSmallIntegerField()
+
+    class Meta:
+        ordering = ['min_guests']
+
+    def __str__(self):
+        return f'{self.min_guests} to {self.max_guests}: {self.minutes} min'
 
 
 class RestaurantImage(models.Model):

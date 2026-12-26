@@ -68,6 +68,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'django.contrib.postgres',
 
     # Third-party
     'rest_framework',
@@ -77,6 +78,7 @@ INSTALLED_APPS = [
     'accounts',
     'restaurants',
     'layouts',
+    'bookings',
 ]
 
 MIDDLEWARE = [
@@ -139,6 +141,11 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
+    # How often one person may try to hold a table. See HoldThrottle.
+    'DEFAULT_THROTTLE_RATES': {'holds': '10/min'},
+    # How many of our own proxies stand in front of the server. With 0, the
+    # X-Forwarded-For header is ignored, because anybody can fake it.
+    'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '').strip() or 0),
 }
 
 SIMPLE_JWT = {
