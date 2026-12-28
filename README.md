@@ -11,12 +11,12 @@ Each user has one role: guest, manager or staff. Each manager has one
 restaurant. The React frontend lives in a separate repository.
 
 > Built so far: user accounts, login, restaurant profiles, staff accounts, floor
-> plans, availability, table holds, bookings without a deposit, changing and
-> cancelling, staff actions and emails. Payment is not built yet, so refunds are
-> only saved as an amount due.
+> plans, availability, table holds, bookings, changing and cancelling, staff
+> actions, emails, and deposits with Stripe and eSewa. Payments work in **test
+> mode only**.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
-PostgreSQL, Pillow (checks uploaded pictures), pytest
+PostgreSQL, Pillow (checks uploaded pictures), Stripe, pytest
 
 ## Setup on Windows (PowerShell)
 
@@ -142,6 +142,7 @@ Restaurant fields: only `name` is required.
 | `timezone` | `Asia/Kathmandu` | |
 | `booking_minutes` | `120` | Length of one booking |
 | `default_deposit` | `0.00` | |
+| `currency` | `NPR` | Of the deposits: `NPR` or `USD`. A new value changes new bookings only |
 | `is_published` | `false` | Hidden from the public until `true` |
 
 The manager's answer also has `layout_status` (`draft` or `published`),
@@ -454,6 +455,97 @@ a booking of another one gives 404.
 - Every change is kept in **Booking events** in the admin site: who, what and
   when. Nobody can edit or delete them there.
 
+## Payments
+
+**Test mode only.** The server does not start with a live Stripe key or with an
+eSewa status address outside the known sandbox hosts. Guests pay on Stripe's or
+eSewa's own page, so card numbers never reach this server.
+
+| Method and path | Send | Who |
+| --- | --- | --- |
+| `GET my/bookings/{reference}/payment-options/` | | The guest |
+| `POST my/bookings/{reference}/payments/` | `provider` (`esewa` or `stripe`), optional `new_attempt` | The guest |
+| `POST payments/{payment}/return/` | `data`, only when eSewa added it to the address | Everyone with the address |
+| `POST payments/webhooks/stripe/` | Stripe's signed event | Stripe |
+| `GET payment-offers/{token}/` | | The link in the email |
+| `POST payment-offers/{token}/accept/` | `table` | The link in the email |
+| `POST payment-offers/{token}/decline/` | | The link in the email |
+| `GET manage/payments/` | Optional `?status=needs_review`, `?refund_status=manual_needed` | Manager, staff |
+| `POST manage/payments/{payment}/check/` | | Manager |
+| `POST manage/bookings/{reference}/refund/` | `version`, `amount`, `reason` | Manager, staff |
+| `POST manage/refunds/{refund}/complete/` | | Manager |
+
+### Paying
+
+1. After the checkout, ask for the payment options. They list the providers that
+   have keys and accept the booking's currency: Stripe for NPR and USD, eSewa for
+   NPR only.
+2. Start a payment. The answer has `method`, `url` and `fields`. For `GET`, open
+   the `url`. For `POST`, submit a form with the `fields` to it.
+3. The provider sends the guest to `{FRONTEND_URL}/payments/return/{payment}`, a
+   page of the frontend, also after a failure. It calls `return/`, with the value
+   of `?data=` when there is one, and shows the `status`.
+
+- **The page alone never confirms anything.** The server asks the provider and
+  compares the amount, currency and reference.
+- The return page works without a login and shows no personal details. While the
+  `status` is `pending`, call it again after some seconds.
+- The amount always comes from the booking. The payment does not make the hold
+  longer.
+- Starting again returns the same page. Send `new_attempt: true` when the guest
+  wants to try again, for example after eSewa's failure page.
+- A provider that does not answer gives 503 with `code` `provider_unavailable`.
+- Each attempt is checked for 30 minutes from its own start, also when the
+  booking has expired or the guest has started a newer attempt.
+- `needs_review` means that something did not match. It never confirms a booking.
+  Settle it in the provider's dashboard, then use `check/`.
+
+### Paid too late
+
+If the table is still free, the booking is confirmed. Otherwise the guest gets an
+email with a link to choose one of up to 3 similar tables or the money. Without an
+answer they get a full refund after 24 hours, or at the start of the visit if that
+is sooner. Without another table, or after the start, the refund is made at once.
+A second payment for one booking is always refunded.
+
+### Refunds
+
+- `check_payments` sends Stripe refunds. After 5 failed tries a refund becomes
+  `manual_needed`.
+- eSewa documents no refund API, so its refunds are `manual_needed` from the start.
+  A manager sends the money and then calls `complete/`. For Stripe this first asks
+  whether Stripe has made the refund after all.
+- `refund/` sets the total refund of a cancelled, completed or no-show booking.
+  Money that has been sent stays sent, so it can then only go up. When the
+  restaurant cancelled, it is always full.
+
+### The command
+
+Let a scheduler run this **every minute**. Without it, no refund is sent, no offer
+ends, and a guest who closes the browser is not confirmed by eSewa:
+
+```powershell
+python manage.py check_payments
+```
+
+### Trying it with real sandboxes
+
+- **Stripe:** put your test keys in `.env`. `stripe listen --forward-to
+  localhost:8000/api/v1/payments/webhooks/stripe/` sends events to your computer
+  and prints the `whsec_` secret. Send `checkout.session.*` and `refund.*`.
+- **eSewa:** the product code, test key and test accounts are on
+  [eSewa's page](https://developer.esewa.com.np/pages/Epay).
+- **Test the eSewa status address with a real sandbox payment.** One copy of eSewa's
+  page says `rc.esewa.com.np`, which is the default, and another says
+  `uat.esewa.com.np`. If a completed payment stays `pending`, change
+  `ESEWA_STATUS_URL`.
+- eSewa's V2 page mentions a payment notification (IPN) but gives no details, so it
+  is **not built**. An eSewa payment that arrives after the 30 minutes is found only
+  when the guest opens the return page or a manager uses `check/`.
+
+Every step is kept in **Payment events** in the admin site. PostgreSQL itself
+refuses to change or delete these rows.
+
 ## Emails
 
 Guests get an email when a booking is confirmed, changed or cancelled. It is sent
@@ -492,4 +584,7 @@ pytest
 | `FRONTEND_URL` | The website that opens the links in emails | On a live server (default `http://localhost:5173`) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | Mail server | When `DEBUG` is `False` |
 | `DEFAULT_FROM_EMAIL` | Sender of the emails | When `DEBUG` is `False` |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe test keys | For Stripe |
+| `ESEWA_PRODUCT_CODE`, `ESEWA_SECRET_KEY` | eSewa sandbox shop | For eSewa |
+| `ESEWA_STATUS_URL` | eSewa's status check, on a known sandbox host only | No (default on `rc.esewa.com.np`) |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

@@ -153,6 +153,7 @@ def test_manager_creates_a_restaurant():
         'timezone': 'Asia/Kathmandu',
         'booking_minutes': 120,
         'default_deposit': '0.00',
+        'currency': 'NPR',
         'images': [],
         'is_published': False,
         'layout_status': 'draft',

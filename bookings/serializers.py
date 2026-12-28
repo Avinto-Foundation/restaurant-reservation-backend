@@ -157,6 +157,7 @@ class BookingSerializer(serializers.ModelSerializer):
             'starts_at',
             'ends_at',
             'deposit',
+            'currency',
             'max_refund_percent',
             'refund_due',
             'cancel_reason',

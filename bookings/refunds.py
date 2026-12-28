@@ -3,8 +3,6 @@
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from .models import Booking
-
 CENT = Decimal('0.01')
 
 
@@ -24,10 +22,9 @@ def refund_percent(booking, now):
 
 
 def paid_deposit(booking):
-    """A booking is confirmed only after its deposit has been paid."""
-    if booking.status == Booking.Status.CONFIRMED:
-        return booking.deposit
-    return Decimal('0')
+    """What our server has verified as paid, whatever the status says."""
+    payment = booking.payments.filter(counts=True, status='paid').first()
+    return payment.amount if payment else Decimal('0')
 
 
 def refund_amount(booking, percent):

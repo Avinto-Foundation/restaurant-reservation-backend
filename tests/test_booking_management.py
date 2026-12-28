@@ -12,6 +12,7 @@ from bookings.changes import NEXT_STATUS, Actor, ActorKind, BookingConflict, cha
 from bookings.links import make_token
 from bookings.models import Booking, BookingEvent
 from bookings.refunds import refund_percent
+from payments.models import Payment
 
 from test_bookings import (  # noqa: F401 (some are fixtures)
     CONTACT,
@@ -40,7 +41,8 @@ Status = Booking.Status
 def book(restaurant, table, user, paid=None, **changes):
     """A confirmed booking for Monday 19:00, ten hours from now.
 
-    Payments do not exist yet, so "paid" sets the result of one directly.
+    "paid" saves the result of a payment directly. The tests of payments
+    themselves are in test_payments.py.
     """
     booking = held(restaurant, table, client=client_for(user), **changes)
     if paid:
@@ -52,6 +54,15 @@ def book(restaurant, table, user, paid=None, **changes):
     if paid:
         Booking.objects.filter(reference=booking['reference']).update(
             deposit=Decimal(paid)
+        )
+        Payment.objects.create(
+            booking=Booking.objects.get(reference=booking['reference']),
+            provider='stripe',
+            amount=Decimal(paid),
+            currency='NPR',
+            status='paid',
+            counts=True,
+            provider_payment_id='pi_1',
         )
     return Booking.objects.get(reference=booking['reference'])
 
@@ -512,8 +523,10 @@ def test_only_valid_status_changes(restaurant, table, guest, old):
 
 
 def test_finished_bookings_stay_finished():
-    finished = {'completed', 'cancelled', 'no_show', 'expired', 'released'}
+    finished = {'completed', 'cancelled', 'no_show', 'released'}
     assert not finished & set(NEXT_STATUS)
+    # Only for a late payment that was verified.
+    assert NEXT_STATUS[Status.EXPIRED] == {Status.CONFIRMED}
     assert NEXT_STATUS[Status.SEATED] == {Status.COMPLETED}
 
 

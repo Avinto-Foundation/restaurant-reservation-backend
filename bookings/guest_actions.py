@@ -11,6 +11,8 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import NotFound, ValidationError
 
+from payments.refunds import Reason, refund_booking
+
 from . import emails
 from .availability import (
     ANY_TABLE,
@@ -104,6 +106,7 @@ def cancel_booking(bookings, actor, version, expected_refund):
         status=Status.CANCELLED,
         refund_due=refund,
     )
+    refund_booking(booking, refund, Reason.GUEST_CANCELLED, actor)
     emails.send_after_commit(booking, emails.CANCELLED)
     return booking
 

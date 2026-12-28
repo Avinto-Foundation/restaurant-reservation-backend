@@ -17,6 +17,12 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from payments.config import (
+    check_esewa_status_url,
+    check_stripe_secret_key,
+    check_stripe_webhook_secret,
+)
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -84,6 +90,7 @@ INSTALLED_APPS = [
     'restaurants',
     'layouts',
     'bookings',
+    'payments',
 ]
 
 MIDDLEWARE = [
@@ -146,9 +153,14 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.IsAuthenticated',
     ],
-    # How often one person may try to hold a table, or open a secure link.
-    # See bookings/throttles.py.
-    'DEFAULT_THROTTLE_RATES': {'holds': '10/min', 'links': '60/min'},
+    # How often one person may try to hold a table, open a secure link, start
+    # a payment, or open the page after a payment. See bookings/throttles.py.
+    'DEFAULT_THROTTLE_RATES': {
+        'holds': '10/min',
+        'links': '60/min',
+        'payments': '10/min',
+        'payment-returns': '30/min',
+    },
     # How many of our own proxies stand in front of the server. With 0, the
     # X-Forwarded-For header is ignored, because anybody can fake it.
     'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '').strip() or 0),
@@ -241,3 +253,21 @@ DEFAULT_FROM_EMAIL = (
 FRONTEND_URL = (
     os.getenv('FRONTEND_URL', '').strip() or 'http://localhost:5173'
 ).rstrip('/')
+
+
+# Payments. Test mode only: the server refuses to start with a live key or
+# with an address that is not a known eSewa sandbox. A provider without its
+# keys is not offered.
+STRIPE_SECRET_KEY = check_stripe_secret_key(
+    os.getenv('STRIPE_SECRET_KEY', '').strip()
+)
+STRIPE_WEBHOOK_SECRET = check_stripe_webhook_secret(
+    os.getenv('STRIPE_WEBHOOK_SECRET', '').strip()
+)
+ESEWA_PRODUCT_CODE = os.getenv('ESEWA_PRODUCT_CODE', '').strip()
+ESEWA_SECRET_KEY = os.getenv('ESEWA_SECRET_KEY', '').strip()
+# Copies of eSewa's own page do not agree on this address.
+ESEWA_STATUS_URL = check_esewa_status_url(
+    os.getenv('ESEWA_STATUS_URL', '').strip()
+    or 'https://rc.esewa.com.np/api/epay/transaction/status/'
+)

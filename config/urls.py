@@ -25,6 +25,7 @@ urlpatterns = [
     path('api/v1/', include('restaurants.urls')),
     path('api/v1/', include('layouts.urls')),
     path('api/v1/', include('bookings.urls')),
+    path('api/v1/', include('payments.urls')),
 ]
 
 # Show uploaded files on your own computer. This adds nothing when DEBUG is

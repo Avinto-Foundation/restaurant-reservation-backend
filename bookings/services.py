@@ -216,6 +216,7 @@ def hold_table(table, slot, party_size, user, old_token):
         hold_expires_at=now + HOLD_TIME,
         hold_token_hash=hash_token(token),
         deposit=table_deposit(table, restaurant),
+        currency=restaurant.currency,
         full_refund_hours=restaurant.full_refund_hours,
         half_refund_hours=restaurant.half_refund_hours,
     )

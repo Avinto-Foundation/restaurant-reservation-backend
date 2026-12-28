@@ -38,6 +38,8 @@ NEXT_STATUS = {
         Status.CANCELLED,
         Status.EXPIRED,
     },
+    # Only payments/results.py does this, for a verified late payment.
+    Status.EXPIRED: {Status.CONFIRMED},
     Status.CONFIRMED: {Status.SEATED, Status.CANCELLED, Status.NO_SHOW},
     Status.SEATED: {Status.COMPLETED},
     Status.BLOCKED: {Status.RELEASED},

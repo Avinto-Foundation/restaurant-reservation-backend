@@ -18,3 +18,11 @@ class LinkThrottle(HoldThrottle):
     """Slows down anybody who tries to guess a secure link."""
 
     scope = 'links'
+
+
+class PaymentThrottle(HoldThrottle):
+    scope = 'payments'
+
+
+class PaymentReturnThrottle(HoldThrottle):
+    scope = 'payment-returns'
