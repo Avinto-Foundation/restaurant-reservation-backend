@@ -10,8 +10,8 @@ from zoneinfo import ZoneInfo
 
 from layouts.models import Table
 
-from .availability import active_bookings, day_availability, overlapping
-from .models import Booking
+from . import holds
+from .availability import day_availability, load_busy
 from .schedule import get_slots
 from .serializers import TIME_FORMAT, local
 
@@ -29,16 +29,12 @@ def with_free_tables(restaurants, date, time, party_size):
     ).prefetch_related('opening_periods', 'dining_times')
     days = [(r, get_slots(r, date, party_size)) for r in restaurants]
     days = [(restaurant, slots) for restaurant, slots in days if slots]
-    tables, bookings = load_together(days)
+    tables, busy = load_together(days)
 
     found = []
     for restaurant, slots in days:
         answer = day_availability(
-            restaurant,
-            slots,
-            party_size,
-            tables=tables[restaurant.pk],
-            bookings=bookings[restaurant.pk],
+            slots, party_size, tables[restaurant.pk], busy[restaurant.pk]
         )
         if add_times(restaurant, answer, date, time):
             found.append(restaurant)
@@ -46,21 +42,23 @@ def with_free_tables(restaurants, date, time, party_size):
 
 
 def load_together(days):
-    """All tables and bookings of these days, grouped by restaurant."""
-    tables, bookings = defaultdict(list), defaultdict(list)
+    """All tables, holds and bookings of these days, by restaurant."""
+    tables, busy = defaultdict(list), defaultdict(list)
     if not days:
-        return tables, bookings
+        return tables, busy
     ids = [restaurant.pk for restaurant, _ in days]
+    held = holds.active(ids)
     for table in Table.objects.filter(restaurant__in=ids):
         tables[table.restaurant_id].append(table)
     every_slot = [slot for _, slots in days for slot in slots]
-    for booking in overlapping(
-        active_bookings(Booking.objects.filter(restaurant__in=ids)),
+    for one in load_busy(
+        ids,
         min(slot.starts_at for slot in every_slot),
         max(slot.blocked_until for slot in every_slot),
+        held,
     ):
-        bookings[booking.restaurant_id].append(booking)
-    return tables, bookings
+        busy[one.restaurant_id].append(one)
+    return tables, busy
 
 
 def add_times(restaurant, answer, date, time):

@@ -7,6 +7,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from bookings import holds
 from bookings.changes import SYSTEM, Actor, ActorKind
 from bookings.guest_actions import shown_bookings
 from bookings.models import Booking
@@ -52,9 +53,21 @@ class GuestPaymentView(APIView):
             user=self.request.user, reference=self.kwargs['reference']
         )
 
+    def refuse_hold(self, bookings):
+        """A hold before its checkout is not in PostgreSQL. Explain the 409."""
+        if bookings.exists():
+            return
+        try:
+            hold = holds.find(self.kwargs['reference'])
+        except holds.HoldsUnavailable:
+            return  # Then it is a 404, like any unknown reference.
+        if hold and hold.user_id == self.request.user.pk:
+            check_can_pay(hold)
+
 
 class PaymentOptionsView(GuestPaymentView):
     def get(self, request, reference):
+        self.refuse_hold(self.get_bookings())
         booking = get_object_or_404(
             self.get_bookings().select_related('restaurant')
         )
@@ -78,11 +91,9 @@ class PaymentStartView(GuestPaymentView):
     throttle_classes = [PaymentThrottle]
 
     def post(self, request, reference):
-        payment, page = start_payment(
-            self.get_bookings(),
-            request.user,
-            **read(StartSerializer, request.data),
-        )
+        data = read(StartSerializer, request.data)
+        self.refuse_hold(self.get_bookings())
+        payment, page = start_payment(self.get_bookings(), request.user, **data)
         return Response(
             {
                 'reference': payment.reference,

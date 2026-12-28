@@ -10,8 +10,13 @@ from rest_framework.exceptions import ValidationError
 
 from payments.refunds import Reason, refund_booking
 
-from . import emails
-from .availability import active_bookings, load_tables, overlapping
+from . import emails, holds
+from .availability import (
+    active_bookings,
+    held_or_none,
+    load_tables,
+    overlapping,
+)
 from .changes import (
     BookingConflict,
     change,
@@ -69,8 +74,13 @@ def day_blocks(restaurant, date):
 
 
 def floor_state(restaurant):
-    """Each table with its state now and the booking or block behind it."""
+    """Each table with its state now and the booking or block behind it.
+
+    Also says whether the holds are known. Without Redis they are not.
+    """
+    held = held_or_none([restaurant.pk])  # Before the bookings.
     now = timezone.now()
+    tables = load_tables(restaurant)
     # A group that stays too long is still seated after its time.
     current = (
         active_bookings(restaurant.bookings)
@@ -84,12 +94,34 @@ def floor_state(restaurant):
         .select_related('restaurant', 'table')
         .order_by('starts_at')
     )
+    current = [*current, *upcoming_holds(held or (), tables, current, now)]
+    current.sort(key=lambda booking: booking.starts_at)
     by_table = {}
     for booking in current:
         by_table.setdefault(booking.table_id, []).append(booking)
-    return [
+    states = [
         (table, *table_state(by_table.get(table.pk, []), now))
-        for table in load_tables(restaurant)
+        for table in tables
+    ]
+    return states, held is not None
+
+
+def upcoming_holds(held, tables, bookings, now):
+    """The holds of the next 24 hours, for the floor view."""
+    by_id = {str(table.pk): table for table in tables}
+    saved = {booking.reference for booking in bookings}
+    found = [
+        holds.to_booking(entry, by_id[entry['table']])
+        for entry in held
+        if entry['state'] == holds.HELD
+        and entry['table'] in by_id
+        and entry['reference'] not in saved
+    ]
+    return [
+        hold
+        for hold in found
+        if hold.starts_at <= now + timedelta(hours=24)
+        and hold.blocked_until > now
     ]
 
 
@@ -197,22 +229,26 @@ def find_table(restaurant, table_id):
     return table
 
 
-def check_time_free(table, start, end):
+def check_time_free(table, start, end, held_from):
     """Refuse when a booking, hold or block is in the way."""
-    other = (
-        overlapping(active_bookings(table.bookings), start, end)
-        .order_by('starts_at')
-        .first()
+    starts = list(
+        overlapping(active_bookings(table.bookings), start, end).values_list(
+            'starts_at', flat=True
+        )
     )
-    if other:
-        raise table_taken(table, other)
+    if held_from:
+        starts.append(held_from)
+    if starts:
+        raise table_taken(table, min(starts))
 
 
-def table_taken(table, other=None):
+def table_taken(table, taken_from=None):
     return BookingConflict(
         f'Table {table.number} is not free for all of this time.',
         'table_taken',
-        taken_from=local(other.starts_at, table.restaurant) if other else None,
+        taken_from=(
+            local(taken_from, table.restaurant) if taken_from else None
+        ),
     )
 
 
@@ -242,7 +278,6 @@ def add_walk_in(
     minutes = minutes or dining_minutes(restaurant, party_size)
     end = now + timedelta(minutes=minutes)
     blocked_until = end + timedelta(minutes=restaurant.turnover_minutes)
-    check_time_free(table, now, blocked_until)
     booking = Booking(
         kind=Kind.WALK_IN,
         status=Status.SEATED,
@@ -255,7 +290,9 @@ def add_walk_in(
         created_at=now,
         **contact,
     )
-    return save_new(booking, actor, 'walk_in')
+    with holds.claim(table, now, blocked_until) as held_from:
+        check_time_free(table, now, blocked_until, held_from)
+        return save_new(booking, actor, 'walk_in')
 
 
 @transaction.atomic
@@ -272,7 +309,6 @@ def block_table(restaurant, actor, *, table, ends_at, starts_at=None, reason='')
         )
     if start == now:
         check_not_in_use(table, now)
-    check_time_free(table, start, ends_at)
     booking = Booking(
         kind=Kind.BLOCK,
         status=Status.BLOCKED,
@@ -285,7 +321,9 @@ def block_table(restaurant, actor, *, table, ends_at, starts_at=None, reason='')
         created_at=now,
         notes=reason,
     )
-    return save_new(booking, actor, 'blocked')
+    with holds.claim(table, start, ends_at) as held_from:
+        check_time_free(table, start, ends_at, held_from)
+        return save_new(booking, actor, 'blocked')
 
 
 @transaction.atomic

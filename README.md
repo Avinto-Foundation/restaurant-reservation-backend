@@ -16,11 +16,15 @@ restaurant. The React frontend lives in a separate repository.
 > mode only**.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
-PostgreSQL, Pillow (checks uploaded pictures), Stripe, pytest
+PostgreSQL, Redis (table holds, rate limits, cache), Pillow (checks uploaded
+pictures), Stripe, pytest
+
+Why it is built this way: [docs/decisions.md](docs/decisions.md).
 
 ## Setup on Windows (PowerShell)
 
-You need Python 3.12 or newer, Git, and a running PostgreSQL server.
+You need Python 3.12 or newer, Git, a running PostgreSQL server, and Docker
+Desktop for Redis.
 
 1. Clone the project and open its folder:
 
@@ -67,7 +71,16 @@ You need Python 3.12 or newer, Git, and a running PostgreSQL server.
    If your `.env` is from an earlier version, add the `CORS_ALLOWED_ORIGINS`
    line from `.env.example`.
 
-6. Check the setup and create the database tables:
+6. Start Docker Desktop, and then Redis:
+
+   ```powershell
+   docker compose up -d
+   ```
+
+   From now on Redis starts together with Docker Desktop. `docker compose stop`
+   stops it. With `DEBUG=True` you need no `REDIS_URL` in `.env`.
+
+7. Check the setup and create the database tables:
 
    ```powershell
    python manage.py check
@@ -78,7 +91,7 @@ You need Python 3.12 or newer, Git, and a running PostgreSQL server.
    migrated before the custom user model existed. If it holds nothing you
    need, create a new empty database, update `DB_NAME`, and migrate again.
 
-7. Create an admin account for http://127.0.0.1:8000/admin/:
+8. Create an admin account for http://127.0.0.1:8000/admin/:
 
    ```powershell
    python manage.py createsuperuser
@@ -382,8 +395,12 @@ layout are both published.
 - A taken table gives 409 with `code` `table_taken` and `alternatives`, up to
   three similar free tables.
 - More than 10 tries in a minute give 429. They are counted per account, or per
-  IP address without a login. Each server process counts for itself; use a shared
-  cache, such as Redis, when you run several.
+  IP address without a login, and all server processes count together.
+- Holds live in Redis, not in PostgreSQL. A day after a hold has ended, its
+  reference gives 404.
+- **Without Redis**, availability, the search with a date, new holds, `extend/`,
+  `release/` and the first `checkout/` give 503 with `code` `holds_unavailable`.
+  Everything else works.
 
 ### Checkout
 
@@ -447,6 +464,8 @@ a booking of another one gives 404.
 | `POST blocks/{reference}/unblock/` | `version` | Free it again |
 
 - `reserved_soon` means that a booking or hold starts within 60 minutes.
+- When Redis is down, `floor-state/` cannot show holds. It then has the header
+  `X-Holds-Unavailable: true`. Show a warning, because a free table may be held.
 - Block times without an offset are on the restaurant's clock.
 - A walk-in or block that would overlap a booking gives 409 with `taken_from`, the
   start of what is in the way. Send fewer `minutes` for a short walk-in.
@@ -572,6 +591,9 @@ before get none.
 pytest
 ```
 
+Redis must run. The tests empty its database 15 and never use the normal one, and
+they stop if `REDIS_URL` points to 15.
+
 ## Environment variables
 
 | Name | Purpose | Required |
@@ -587,4 +609,5 @@ pytest
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe test keys | For Stripe |
 | `ESEWA_PRODUCT_CODE`, `ESEWA_SECRET_KEY` | eSewa sandbox shop | For eSewa |
 | `ESEWA_STATUS_URL` | eSewa's status check, on a known sandbox host only | No (default on `rc.esewa.com.np`) |
+| `REDIS_URL` | Redis for holds, rate limits and cache | When `DEBUG` is `False` (otherwise `redis://127.0.0.1:6379/0`) |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

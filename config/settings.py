@@ -68,6 +68,9 @@ ALLOWED_HOSTS = env_list('ALLOWED_HOSTS')
 
 # Websites whose pages may call this API, such as the React frontend.
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS')
+# The staff floor view sends this one when Redis is down. Without this line
+# the browser hides it from the frontend.
+CORS_EXPOSE_HEADERS = ['X-Holds-Unavailable']
 
 
 # Application definition
@@ -136,8 +139,22 @@ DATABASES = {
         "PASSWORD": require_env("DB_PASSWORD"),
         "HOST": require_env("DB_HOST"),
         "PORT": require_env("DB_PORT"),
+        # Opening a connection takes far longer than a query. A server that
+        # reuses its threads keeps each connection for a minute. runserver
+        # makes a new thread for every request, so it gains nothing here.
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
 }
+
+
+# Redis: table holds, rate limits and copies of data that rarely changes.
+# On your own computer it may be left out. A live server must name its own.
+
+if DEBUG and not os.getenv('REDIS_URL', '').strip():
+    REDIS_URL = 'redis://127.0.0.1:6379/0'
+else:
+    REDIS_URL = require_env('REDIS_URL')
 
 
 # Users and login

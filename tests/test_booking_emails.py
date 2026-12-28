@@ -161,7 +161,8 @@ def test_nothing_is_sent_before_or_without_a_commit():
         assert mail.outbox == []
         transaction.set_rollback(True)
     assert mail.outbox == []
-    book(restaurant, table, user)
+    # The hold is in Redis, so it is not undone. Nobody else has the table.
+    book(restaurant, table, user, at='12:00')
     assert len(mail.outbox) == 1
 
 

@@ -5,6 +5,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from restaurants.cache import remember
 from restaurants.models import Restaurant
 from restaurants.serializers import ManageRestaurantSerializer
 from restaurants.views import ManagerMixin
@@ -131,17 +132,29 @@ class ManageTablePhotoDeleteView(ManagerMixin, generics.DestroyAPIView):
         )
 
 
-class PublicFloorListView(generics.ListAPIView):
-    serializer_class = LayoutSerializer
+class PublicFloorListView(APIView):
     permission_classes = [AllowAny]
     # Ignore any old token the browser sends, so it cannot block the page.
     authentication_classes = []
 
-    def get_queryset(self):
-        restaurant = get_object_or_404(
-            Restaurant,
-            slug=self.kwargs['slug'],
-            is_published=True,
-            layout_published_at__isnull=False,
+    def get(self, request, slug):
+        found = Restaurant.objects.filter(
+            slug=slug, is_published=True, layout_published_at__isnull=False
         )
-        return restaurant.floors.prefetch_related(*services.LAYOUT_PARTS)
+
+        def load():
+            floors = get_object_or_404(found).floors.prefetch_related(
+                *services.LAYOUT_PARTS
+            )
+            return LayoutSerializer(floors, many=True).data
+
+        floors = remember(
+            'floors', slug, lambda: get_object_or_404(found.only('pk')).pk, load
+        )
+        # The copy has short picture addresses, because the server's own name
+        # can differ from request to request.
+        for floor in floors:
+            for table in floor['tables']:
+                for photo in table['photos']:
+                    photo['image'] = request.build_absolute_uri(photo['image'])
+        return Response(floors)

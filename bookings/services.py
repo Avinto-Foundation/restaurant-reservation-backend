@@ -1,17 +1,18 @@
-"""Everything that changes a booking.
+"""Holds, and how a hold becomes a booking.
 
-Each change is one transaction that locks the table first, so changes to one
-table take turns. The database constraint no_overlapping_bookings is the final
-protection, also against code that forgets to lock.
+A hold lives in Redis, see holds.py. A booking is a row in PostgreSQL, made at
+checkout. Each change of a booking is one transaction that locks the table
+first, so changes to one table take turns. The database constraint
+no_overlapping_bookings is the final protection, also against code that
+forgets to lock.
 """
 
 import hashlib
 import secrets
 from datetime import timedelta
+from functools import partial
 
-from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import (
     NotFound,
@@ -19,14 +20,16 @@ from rest_framework.exceptions import (
     ValidationError,
 )
 
+from config.redis import after_commit
 from layouts.models import Table
 
-from . import emails
+from . import emails, holds
 from .availability import (
     ANY_TABLE,
     active_bookings,
     free_tables,
     is_suitable,
+    load_tables,
     overlapping,
     similar_tables,
     table_deposit,
@@ -42,8 +45,6 @@ from .models import Booking
 from .schedule import find_slot
 from .serializers import TableSerializer
 
-HOLD_TIME = timedelta(minutes=3)
-EXTRA_TIME = timedelta(minutes=3)
 # From the start of the hold until the payment.
 CHECKOUT_TIME = timedelta(minutes=10)
 
@@ -82,7 +83,7 @@ def new_reference():
 
 
 def expire_late(bookings):
-    """The constraint cannot look at the clock, so late holds get marked.
+    """The constraint cannot look at the clock, so late payments get marked.
 
     Lock the tables of these bookings first.
     """
@@ -106,24 +107,10 @@ def lock_tables(table_ids):
 # Making a hold
 
 
-def old_holds(restaurant, user, old_token):
-    """This person's holds here: from their login, their old token, or both."""
-    mine = Q()
-    if user:
-        mine |= Q(user=user)
-    if old_token:
-        mine |= Q(hold_token_hash=hash_token(old_token))
-    if not mine:
-        return Booking.objects.none()
-    return Booking.objects.filter(
-        mine, restaurant=restaurant, status=Status.HELD
-    )
-
-
 def create_hold(
     restaurant, *, table, date, time, party_size, user=None, old_token=''
 ):
-    """Hold a table and return the booking and its secret token.
+    """Hold a table and return the hold and its secret token.
 
     If this fails, the person keeps the hold they already had.
     """
@@ -138,23 +125,22 @@ def create_hold(
             }
         )
 
+    old_token = hash_token(old_token) if old_token else ''
     if table == ANY_TABLE:
-        # Their own old hold is released, so its table counts as free.
-        mine = list(
-            old_holds(restaurant, user, old_token).values_list('pk', flat=True)
-        )
-        for choice in free_tables(restaurant, slot, party_size, ignore=mine):
-            try:
-                return hold_table(choice, slot, party_size, user, old_token)
-            except TableTaken:
-                continue  # Somebody was faster. Try the next table.
-        raise table_taken_answer(
-            'No suitable table is free at this time.', [], restaurant
-        )
+        # Only bookings are left out here. Redis skips the held tables itself
+        # when it takes one, and knows the person's own old hold.
+        choices = free_tables(restaurant, slot, party_size, held=())
+        try:
+            return hold_first(
+                restaurant, choices, slot, party_size, user, old_token
+            )
+        except TableTaken:
+            raise table_taken_answer(
+                'No suitable table is free at this time.', [], restaurant
+            )
 
-    wanted = (
-        restaurant.tables.select_related('zone').filter(pk=table).first()
-    )
+    tables = load_tables(restaurant)
+    wanted = next((found for found in tables if found.pk == table), None)
     if wanted is None:
         raise ValidationError({'table': ['This restaurant has no such table.']})
     if not is_suitable(wanted, party_size):
@@ -167,44 +153,81 @@ def create_hold(
             }
         )
     try:
-        return hold_table(wanted, slot, party_size, user, old_token)
+        return hold_first(
+            restaurant, [wanted], slot, party_size, user, old_token
+        )
     except TableTaken:
         raise table_taken_answer(
             'This table has just been taken.',
-            similar_tables(wanted, restaurant, slot, party_size),
+            similar_tables(
+                wanted,
+                restaurant,
+                slot,
+                party_size,
+                held=holds.active([restaurant.pk]),
+            ),
             restaurant,
         )
 
 
-@transaction.atomic
-def hold_table(table, slot, party_size, user, old_token):
-    restaurant = table.restaurant
-    if user:
-        # Two requests from one person must take turns, also when they are
-        # for different tables. Otherwise both could end with a hold.
-        get_user_model().objects.select_for_update(no_key=True).get(pk=user.pk)
-
-    previous = old_holds(restaurant, user, old_token)
-    lock_tables({table.pk, *previous.values_list('table_id', flat=True)})
-
-    now = timezone.now()  # After waiting for the locks, not before.
-    expire_late(Booking.objects.filter(table=table))
-    expire_late(previous)
-    for booking in previous:
-        change(
-            booking,
-            Actor(ActorKind.GUEST, user),
-            'released',
-            status=Status.RELEASED,
-        )
-
-    if overlapping(
-        active_bookings(table.bookings), slot.starts_at, slot.blocked_until
-    ).exists():
-        raise TableTaken
-
+def hold_first(restaurant, tables, slot, party_size, user, old_token):
+    """Hold the first of these tables that nobody has, or raise TableTaken."""
     token = secrets.token_urlsafe(32)
-    booking = Booking(
+    used_references = 0
+    while tables:
+        reference = new_reference()
+        result, table_id = holds.take(
+            restaurant,
+            tables,
+            slot,
+            reference=reference,
+            user=user,
+            token=hash_token(token),
+            old_token=old_token,
+        )
+        if result == 'busy':
+            break
+        # Redis has the hold now, so a booking that starts after this line
+        # sees it. One that was faster is in PostgreSQL already.
+        confirmed = False
+        try:
+            if (
+                result == 'used'
+                or Booking.objects.filter(reference=reference).exists()
+            ):
+                used_references += 1
+                if used_references == 10:
+                    raise RuntimeError('Could not find a free reference.')
+                continue
+            taken = overlapping(
+                active_bookings(Booking.objects.filter(table=table_id)),
+                slot.starts_at,
+                slot.blocked_until,
+            )
+            if taken.exists():
+                ids = [table.pk for table in tables]
+                tables = tables[ids.index(table_id) + 1 :]
+                continue
+            hold = new_hold(
+                reference, table_id, slot, party_size, user, hash_token(token)
+            )
+            confirmed = holds.confirm(hold, old_token)
+            if not confirmed:
+                break
+            return hold, token
+        finally:
+            if result == 'taken' and not confirmed:
+                holds.drop(restaurant.pk, reference)
+    raise TableTaken
+
+
+def new_hold(reference, table_id, slot, party_size, user, token_hash):
+    # From PostgreSQL and not from the cache: these prices will be paid.
+    table = Table.objects.select_related('restaurant').get(pk=table_id)
+    restaurant = table.restaurant
+    now = timezone.now()
+    return Booking(
+        reference=reference,
         table=table,
         restaurant=restaurant,
         user=user,
@@ -213,15 +236,13 @@ def hold_table(table, slot, party_size, user, old_token):
         ends_at=slot.ends_at,
         blocked_until=slot.blocked_until,
         created_at=now,
-        hold_expires_at=now + HOLD_TIME,
-        hold_token_hash=hash_token(token),
+        hold_expires_at=now + holds.HOLD_TIME,
+        hold_token_hash=token_hash,
         deposit=table_deposit(table, restaurant),
         currency=restaurant.currency,
         full_refund_hours=restaurant.full_refund_hours,
         half_refund_hours=restaurant.half_refund_hours,
     )
-    save_with_reference(booking)
-    return booking, token
 
 
 def is_overlap_error(error):
@@ -268,14 +289,24 @@ def lock_and_read(bookings, also_lock=(), missing='No such booking.'):
 
 
 def lock_booking(reference, token):
-    """Lock and return a booking. Use inside a transaction.
+    """Return the booking, or the hold as an unsaved booking. Lock its table.
 
-    An unknown reference and a wrong token give the same answer, so nobody can
-    find out which references exist.
+    Use inside a transaction. The lock makes extend, release and checkout of
+    one hold take turns. An unknown reference and a wrong token give the same
+    answer, so nobody can find out which references exist.
     """
     bookings = Booking.objects.filter(
         reference=reference, hold_token_hash=hash_token(token)
     )
+    if not bookings.exists():
+        hold = holds.find(reference)
+        if hold and secrets.compare_digest(
+            hold.hold_token_hash, hash_token(token)
+        ):
+            lock_tables([hold.table_id])
+            # A checkout may have saved it while we waited for the table.
+            if not bookings.exists():
+                return holds.find(reference) or hold
     return lock_and_read(
         bookings, missing='No hold matches this reference and token.'
     )
@@ -307,13 +338,10 @@ def extend_hold(reference, token):
         raise BookingConflict(
             'A hold can be extended only once.', 'already_extended'
         )
-    return change(
-        booking,
-        Actor(ActorKind.GUEST),
-        'extended',
-        hold_expires_at=booking.hold_expires_at + EXTRA_TIME,
-        hold_extended=True,
-    )
+    booking = holds.extend(booking)
+    if booking is None:
+        raise hold_expired()
+    return booking
 
 
 @transaction.atomic
@@ -322,17 +350,12 @@ def release_hold(reference, token):
     if booking.status == Status.RELEASED:
         return  # The same request again. The table is already free.
     check_is_held(booking)
-    change(
-        booking,
-        Actor(ActorKind.GUEST),
-        'released',
-        status=Status.RELEASED,
-    )
+    holds.release(booking)
 
 
 @transaction.atomic
 def checkout(reference, token, user, contact):
-    """Turn a hold into a booking. Repeating this changes nothing."""
+    """Save the hold as a booking. Repeating this changes nothing."""
     booking = lock_booking(reference, token)
     if booking.user_id not in (None, user.pk):
         raise PermissionDenied('This hold belongs to another account.')
@@ -340,10 +363,33 @@ def checkout(reference, token, user, contact):
     if booking.status in (Status.PENDING_PAYMENT, Status.CONFIRMED):
         return booking  # The same request again.
     check_is_held(booking)
+    # From here the hold cannot end before the booking is saved.
+    booking = holds.keep_for_checkout(booking)
+    if booking is None:
+        raise hold_expired()
 
+    expire_late(Booking.objects.filter(table=booking.table_id))
+    try:
+        with transaction.atomic():
+            save_checkout(booking, user, contact)
+    except IntegrityError as error:
+        # Only possible when Redis has lost a hold or was down meanwhile.
+        if (
+            is_overlap_error(error)
+            or Booking.objects.filter(reference=reference).exists()
+        ):
+            raise hold_expired() from error
+        raise
+    after_commit(partial(holds.drop, booking.restaurant_id, reference))
+    if booking.status == Status.CONFIRMED:
+        emails.send_after_commit(booking, emails.CONFIRMED)
+    return booking
+
+
+def save_checkout(booking, user, contact):
     actor = Actor(ActorKind.GUEST, user)
     if booking.deposit > 0:
-        return change(
+        change(
             booking,
             actor,
             'checkout',
@@ -352,14 +398,13 @@ def checkout(reference, token, user, contact):
             hold_expires_at=booking.created_at + CHECKOUT_TIME,
             **contact,
         )
-    change(
-        booking,
-        actor,
-        'confirmed',
-        user=user,
-        status=Status.CONFIRMED,
-        hold_expires_at=None,
-        **contact,
-    )
-    emails.send_after_commit(booking, emails.CONFIRMED)
-    return booking
+    else:
+        change(
+            booking,
+            actor,
+            'confirmed',
+            user=user,
+            status=Status.CONFIRMED,
+            hold_expires_at=None,
+            **contact,
+        )

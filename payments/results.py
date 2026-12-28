@@ -4,14 +4,17 @@ The webhook, the return page and check_payments all use check_payment. It asks
 the provider first, and only then locks rows and saves the result.
 """
 
+from contextlib import nullcontext
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from bookings import emails as booking_emails
+from bookings import holds
 from bookings.availability import (
     active_bookings,
+    held_or_none,
     overlapping,
     similar_tables,
 )
@@ -184,12 +187,30 @@ def confirm(payment, table, actor=SYSTEM):
     booking = payment.booking
     others = table.bookings.exclude(pk=booking.pk)
     expire_late(others)
-    if overlapping(
-        active_bookings(others), booking.starts_at, booking.blocked_until
-    ).exists():
-        raise TableTaken
+    # A booking that is still in time keeps its table, so no hold is there.
+    in_time = (
+        booking.table_id == table.pk
+        and booking.status in Booking.TEMPORARY
+        and booking.hold_expires_at > timezone.now()
+    )
+    claim = (
+        nullcontext()
+        if in_time
+        else holds.claim(
+            table,
+            booking.starts_at,
+            booking.blocked_until,
+            ignore=booking.reference,
+        )
+    )
     try:
-        with transaction.atomic():
+        with claim as held_from, transaction.atomic():
+            if held_from or overlapping(
+                active_bookings(others),
+                booking.starts_at,
+                booking.blocked_until,
+            ).exists():
+                raise TableTaken
             change(
                 booking,
                 actor,
@@ -216,7 +237,8 @@ def tables_to_offer(booking):
         booking.restaurant,
         slot,
         booking.party_size,
-        ignore=[booking.pk],
+        held=held_or_none([booking.restaurant_id]),
+        ignore=booking.reference,
     )
 
 

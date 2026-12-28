@@ -6,7 +6,7 @@ import pytest
 from django.db import IntegrityError, transaction
 from rest_framework_simplejwt.tokens import AccessToken
 
-from bookings import team_actions
+from bookings import holds, team_actions
 from bookings.models import Booking, BookingEvent
 from test_booking_management import book, mine, row
 from test_bookings import (  # noqa: F401 (some are fixtures)
@@ -420,7 +420,7 @@ def test_block_and_unblock(restaurant, table, staff):
     assert made['reason'] == 'Broken leg'
     assert states(restaurant) == {1: 'booked'}
     assert hold(restaurant, table).status_code == 409
-    assert hold(restaurant, table, '20:00').status_code == 201
+    later = held(restaurant, table, '20:00')
 
     path = f'blocks/{made["reference"]}/unblock'
     assert post(staff, path).status_code == 400
@@ -429,7 +429,7 @@ def test_block_and_unblock(restaurant, table, staff):
     assert again.status_code == 409
     assert again.json()['code'] == 'stale'
     assert post(staff, path, version=2).json()['code'] == 'invalid_status'
-    Booking.objects.filter(status='held').update(status='released')
+    holds.drop(restaurant.pk, later['reference'])
     assert hold(restaurant, table).status_code == 201
     actions = BookingEvent.objects.filter(actor=staff)
     assert [e.action for e in actions] == ['unblocked', 'blocked']

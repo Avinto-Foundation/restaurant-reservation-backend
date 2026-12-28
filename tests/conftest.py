@@ -1,6 +1,29 @@
+import os
+from urllib.parse import urlsplit, urlunsplit
+
 import pytest
 import requests
-from django.core.cache import cache
+from django.conf import settings as project_settings
+from django.db.models import QuerySet
+
+from bookings import holds as holds_module
+from bookings import services
+from config import redis as redis_module
+from restaurants import cache as cache_module
+
+# Never the database that the server uses. The tests empty this one. Several
+# test runs at the same time each need their own number.
+TEST_DATABASE = '/' + os.getenv('TEST_REDIS_DATABASE', '15')
+
+
+def redis_test_url(normal):
+    parts = urlsplit(normal)
+    if (parts.path.strip('/') or '0') == TEST_DATABASE[1:]:
+        raise pytest.UsageError(
+            f'REDIS_URL points to database {TEST_DATABASE[1:]}, which the '
+            'tests empty. Use another number.'
+        )
+    return urlunsplit(parts._replace(path=TEST_DATABASE))
 
 
 @pytest.fixture(autouse=True)
@@ -9,10 +32,49 @@ def fast_password_hashing(settings):
     settings.PASSWORD_HASHERS = ['django.contrib.auth.hashers.MD5PasswordHasher']
 
 
+@pytest.fixture(scope='session')
+def test_redis_url():
+    return redis_test_url(project_settings.REDIS_URL)
+
+
 @pytest.fixture(autouse=True)
-def forget_earlier_requests():
-    """The rate limit counts in the cache. Start every test from zero."""
-    cache.clear()
+def empty_redis(settings, test_redis_url):
+    """Every test starts without holds, copies and counted requests."""
+    settings.REDIS_URL = test_redis_url
+    redis_module.client().flushdb()
+
+
+@pytest.fixture(autouse=True)
+def commit_at_once(request, monkeypatch):
+    """Most tests run in a transaction that never commits.
+
+    There, what waits for the commit runs immediately. Tests with
+    transaction=True really commit, so they use the real thing.
+    """
+    marker = request.node.get_closest_marker('django_db')
+    if marker and marker.kwargs.get('transaction'):
+        return
+    for module in (services, holds_module, cache_module):
+        monkeypatch.setattr(module, 'after_commit', lambda action: action())
+
+
+@pytest.fixture(autouse=True)
+def updates_clear_the_cache(monkeypatch):
+    """Tests change rows with update(), which sends no signal.
+
+    Our own code never does that with anything that is in the cache.
+    """
+    real = QuerySet.update
+
+    def update(self, **values):
+        changed = real(self, **values)
+        if self.model._meta.app_label in ('restaurants', 'layouts'):
+            client = redis_module.client()
+            for key in client.scan_iter('restaurant-version:*'):
+                client.delete(key)
+        return changed
+
+    monkeypatch.setattr(QuerySet, 'update', update)
 
 
 @pytest.fixture(autouse=True)

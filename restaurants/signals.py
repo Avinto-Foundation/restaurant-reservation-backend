@@ -1,13 +1,15 @@
-"""Delete picture files from the disk when nothing uses them any more.
+"""What happens when a restaurant changes.
 
-Django removes only the database row and leaves the file behind.
+Picture files that nothing uses any more are deleted from the disk, because
+Django removes only the database row. And old copies leave the cache.
 """
 
 from django.db import transaction
-from django.db.models.signals import post_delete, pre_save
+from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
-from .models import Restaurant, RestaurantImage
+from .cache import forget
+from .models import DiningTime, OpeningPeriod, Restaurant, RestaurantImage
 
 
 def delete_file_after_commit(file):
@@ -33,3 +35,16 @@ def delete_logo(sender, instance, **kwargs):
 @receiver(post_delete, sender=RestaurantImage)
 def delete_gallery_image(sender, instance, **kwargs):
     delete_file_after_commit(instance.image)
+
+
+@receiver([post_save, post_delete], sender=Restaurant)
+def forget_restaurant(sender, instance, **kwargs):
+    forget(instance.pk)
+
+
+# The API replaces both lists with bulk_create, which sends no signal. It
+# also saves the restaurant, so the handler above runs then.
+@receiver(post_save, sender=OpeningPeriod)
+@receiver(post_save, sender=DiningTime)
+def forget_booking_rules(sender, instance, **kwargs):
+    forget(instance.restaurant_id)
