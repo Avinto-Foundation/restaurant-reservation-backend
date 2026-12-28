@@ -1,13 +1,21 @@
+from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from layouts.models import Table
+from restaurants.cache import remember
 from restaurants.models import Restaurant
 
 from . import services
-from .availability import day_availability, table_states
+from .availability import (
+    day_availability,
+    load_day,
+    load_tables,
+    table_states,
+)
 from .schedule import get_slots
 from .serializers import (
     TIME_FORMAT,
@@ -23,12 +31,26 @@ from .throttles import HoldThrottle
 
 
 def get_open_restaurant(slug):
-    """Only a published restaurant with a published layout can be booked."""
-    return get_object_or_404(
-        Restaurant,
-        slug=slug,
-        is_published=True,
-        layout_published_at__isnull=False,
+    """The restaurant with its booking rules and tables, from the cache.
+
+    Only a published restaurant with a published layout can be booked.
+    """
+    found = Restaurant.objects.filter(
+        slug=slug, is_published=True, layout_published_at__isnull=False
+    )
+
+    def load():
+        tables = Table.objects.select_related('zone')
+        return get_object_or_404(
+            found.prefetch_related(
+                'opening_periods',
+                'dining_times',
+                Prefetch('tables', tables, to_attr='loaded_tables'),
+            )
+        )
+
+    return remember(
+        'bookable', slug, lambda: get_object_or_404(found.only('pk')).pk, load
     )
 
 
@@ -48,6 +70,8 @@ class AvailabilityView(APIView):
         query = read(SlotQuerySerializer, request.query_params)
         date, party_size = query['date'], query['party_size']
         slots = get_slots(restaurant, date, party_size)
+        tables = load_tables(restaurant)
+        busy = load_day(restaurant, slots)
 
         answer = {
             'date': date,
@@ -57,7 +81,7 @@ class AvailabilityView(APIView):
             'tables': None,  # Stays empty until a time is sent.
         }
         chosen = None
-        for slot, free in day_availability(restaurant, slots, party_size):
+        for slot, free in day_availability(slots, party_size, tables, busy):
             starts_at = local(slot.starts_at, restaurant)
             time = starts_at[11:16]
             answer['slots'].append(
@@ -74,7 +98,9 @@ class AvailabilityView(APIView):
         if 'time' in query:
             # A time that is not a slot has no tables to choose from.
             states = (
-                table_states(restaurant, chosen, party_size) if chosen else []
+                table_states(chosen, party_size, tables, busy)
+                if chosen
+                else []
             )
             context = {'restaurant': restaurant}
             answer['tables'] = [

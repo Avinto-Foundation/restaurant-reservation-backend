@@ -68,10 +68,9 @@ class DayBookingsView(TeamView):
 class FloorStateView(TeamView):
     def get(self, request):
         restaurant = self.get_restaurant()
+        states, holds_known = team_actions.floor_state(restaurant)
         tables = []
-        for table, state, booking, next_start in team_actions.floor_state(
-            restaurant
-        ):
+        for table, state, booking, next_start in states:
             blocked = state == team_actions.BLOCKED
             data = {
                 'id': table.pk,
@@ -89,9 +88,12 @@ class FloorStateView(TeamView):
                 name = 'block' if blocked else 'booking'
                 data[name] = serializer(booking).data
             tables.append(data)
-        return Response(
+        response = Response(
             {'now': local(timezone.now(), restaurant), 'tables': tables}
         )
+        if not holds_known:
+            response['X-Holds-Unavailable'] = 'true'
+        return response
 
 
 class TeamActionView(TeamView):

@@ -1,4 +1,4 @@
-"""The only place that changes a saved booking.
+"""The only place that changes a booking, or saves a hold as a booking.
 
 It checks the status change, raises the version and writes the audit record.
 The caller locks the booking first and uses a transaction.
@@ -134,6 +134,9 @@ def change(booking, actor, action, **fields):
             )
             setattr(booking, name, value)
     booking.version += 1
-    booking.save(update_fields=[*fields, 'version'])
+    if booking.pk is None:  # A hold from Redis becomes a booking.
+        booking.save(force_insert=True)
+    else:
+        booking.save(update_fields=[*fields, 'version'])
     record(booking, actor, action, changes)
     return booking

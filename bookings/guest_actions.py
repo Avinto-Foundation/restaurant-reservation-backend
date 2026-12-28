@@ -13,11 +13,12 @@ from rest_framework.exceptions import NotFound, ValidationError
 
 from payments.refunds import Reason, refund_booking
 
-from . import emails
+from . import emails, holds
 from .availability import (
     ANY_TABLE,
     active_bookings,
     free_tables,
+    held_or_none,
     is_suitable,
     overlapping,
     similar_tables,
@@ -150,9 +151,15 @@ def new_place(booking, wanted):
             )
 
     choice = wanted.get('table', booking.table_id)
-    own = [booking.pk]  # Its old place does not stand in its own way.
     if choice == ANY_TABLE:
-        tables = free_tables(restaurant, slot, party_size, ignore=own)
+        tables = free_tables(
+            restaurant,
+            slot,
+            party_size,
+            held=held_or_none([restaurant.pk]),
+            # Its old place does not stand in its own way.
+            ignore=booking.reference,
+        )
         if not tables:
             raise table_taken_answer(
                 'No suitable table is free at this time.', [], restaurant
@@ -180,17 +187,34 @@ def new_place(booking, wanted):
     return table, slot, party_size
 
 
-def check_free(booking, table, slot):
+def check_free(booking, table, slot, held):
+    """Raise TableTaken for a hold or another booking in this slot."""
+    if held:
+        raise TableTaken
     others = active_bookings(table.bookings).exclude(pk=booking.pk)
     if overlapping(others, slot.starts_at, slot.blocked_until).exists():
         raise TableTaken
+
+
+def is_held(table, slot, held):
+    return any(
+        entry['table'] == str(table.pk)
+        and holds.from_ms(entry['starts']) < slot.blocked_until
+        and holds.from_ms(entry['blocked']) > slot.starts_at
+        for entry in held
+    )
 
 
 def taken_answer(booking, table, slot, party_size):
     return table_taken_answer(
         'This table is taken. Your booking has not changed.',
         similar_tables(
-            table, booking.restaurant, slot, party_size, ignore=[booking.pk]
+            table,
+            booking.restaurant,
+            slot,
+            party_size,
+            held=held_or_none([booking.restaurant_id]),
+            ignore=booking.reference,
         ),
         booking.restaurant,
     )
@@ -201,8 +225,9 @@ def preview_change(bookings, wanted):
     booking = find_booking(bookings)
     check_can_change(booking)
     table, slot, party_size = new_place(booking, wanted)
+    held = held_or_none([booking.restaurant_id]) or ()
     try:
-        check_free(booking, table, slot)
+        check_free(booking, table, slot, is_held(table, slot, held))
     except TableTaken:
         raise taken_answer(booking, table, slot, party_size)
     return booking, table, slot, party_size, change_terms(booking)
@@ -270,7 +295,6 @@ def move_booking(
         )
 
     expire_late(table.bookings.all())
-    check_free(booking, table, slot)
     fields = {
         'table': table,
         'party_size': party_size,
@@ -282,7 +306,14 @@ def move_booking(
     if slot.starts_at != booking.starts_at:
         fields['reminder_sent_at'] = None  # The new time gets its own.
     try:
-        change(booking, actor, 'changed', **fields)
+        with holds.claim(
+            table,
+            slot.starts_at,
+            slot.blocked_until,
+            ignore=booking.reference,
+        ) as held_from:
+            check_free(booking, table, slot, held_from)
+            change(booking, actor, 'changed', **fields)
     except IntegrityError as error:
         if is_overlap_error(error):
             raise TableTaken from error

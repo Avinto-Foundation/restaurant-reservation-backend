@@ -12,7 +12,7 @@ from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from bookings import services
+from bookings import holds, services
 from bookings.models import Booking
 from layouts.models import Floor, Table, Zone
 from restaurants.models import (
@@ -156,6 +156,17 @@ def held(*args, **kwargs):
     response = hold(*args, **kwargs)
     assert response.status_code == 201, response.data
     return response.json()
+
+
+def the_hold(booking):
+    """The hold behind an answer, as it is in Redis, also when it is over."""
+    return holds.find(booking['reference'])
+
+
+def active_holds():
+    """Every table that somebody holds now, in any restaurant."""
+    entries = holds.active(Restaurant.objects.values_list('pk', flat=True))
+    return [entry for entry in entries if entry['state'] == holds.HELD]
 
 
 def act(action, booking, client=None, **data):
@@ -359,7 +370,7 @@ def test_the_restaurants_own_timezone_counts(table, restaurant, clock):
     assert times(restaurant, sunday) == ['22:30', '23:00']
     booking = held(restaurant, table, at='23:00', date=str(sunday))
     assert booking['starts_at'] == '2027-02-28T23:00:00-05:00'
-    assert Booking.objects.get().starts_at == datetime(2027, 3, 1, 4, tzinfo=UTC)
+    assert the_hold(booking).starts_at == datetime(2027, 3, 1, 4, tzinfo=UTC)
 
 
 def test_a_clock_change_does_not_change_the_meal(restaurant, table):
@@ -368,8 +379,7 @@ def test_a_clock_change_does_not_change_the_meal(restaurant, table):
     OpeningPeriod.objects.update(opens_at=time(1), closes_at=time(5))
     day = date(2027, 3, 14)
     assert times(restaurant, day) == ['01:00', '01:30', '03:00', '03:30', '04:00']
-    held(restaurant, table, at='01:30', date=str(day))
-    booking = Booking.objects.get()
+    booking = the_hold(held(restaurant, table, at='01:30', date=str(day)))
     assert booking.ends_at - booking.starts_at == timedelta(hours=1)
 
 
@@ -456,10 +466,11 @@ def test_a_hold(restaurant, table, clock):
     Table.objects.update(deposit=None)
     Restaurant.objects.update(default_deposit='250')
     booking = held(restaurant, table)
-    saved = Booking.objects.get()
+    saved = the_hold(booking)
 
     assert re.fullmatch(r'SWT-[A-Z2-9]{4}', booking['reference'])
     assert booking['status'] == 'held'
+    assert not Booking.objects.exists()  # Only in Redis.
     assert booking['deposit'] == '250.00'
     assert saved.user is None
     assert saved.hold_expires_at == clock.now() + timedelta(minutes=3)
@@ -467,8 +478,7 @@ def test_a_hold(restaurant, table, clock):
 
     # The deposit is a copy, so a new price does not change it.
     Restaurant.objects.update(default_deposit='900')
-    saved.refresh_from_db()
-    assert saved.deposit == 250
+    assert the_hold(booking).deposit == 250
 
 
 def test_the_table_deposit_wins_even_when_it_is_zero(restaurant, table):
@@ -490,7 +500,7 @@ def test_20_simultaneous_holds_have_one_winner(choice):
 
     codes = together([try_to_hold(number) for number in range(1, 21)])
     assert sorted(codes) == [201] + [409] * 19
-    assert Booking.objects.count() == 1
+    assert len(active_holds()) == 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -500,7 +510,7 @@ def test_simultaneous_any_holds_get_different_tables():
         make_table(restaurant, number)
     codes = together([lambda: hold(restaurant).status_code] * 5)
     assert codes == [201] * 5
-    assert Booking.objects.values('table').distinct().count() == 5
+    assert len({entry['table'] for entry in active_holds()}) == 5
 
 
 @pytest.mark.django_db(transaction=True)
@@ -515,7 +525,7 @@ def test_one_person_cannot_hold_two_tables_at_the_same_moment():
             for table in tables
         ]
     )
-    assert Booking.objects.filter(status='held').count() == 1
+    assert len(active_holds()) == 1
 
 
 @pytest.mark.django_db(transaction=True)
@@ -533,7 +543,7 @@ def test_two_people_swapping_tables_do_not_wait_for_each_other():
     )
     # The first one in is refused. Its table is then free for the other.
     assert set(codes) <= {201, 409}
-    assert Booking.objects.filter(status='held').count() == 2
+    assert len(active_holds()) == 2
 
 
 def test_turnover_and_back_to_back_bookings(restaurant, table):
@@ -553,15 +563,14 @@ def test_an_expired_hold_never_blocks(restaurant, table, guest, clock):
     assert hold(restaurant, table).status_code == 409
 
     clock.move(seconds=1)  # Exactly at the deadline.
-    assert Booking.objects.get().status == 'held'  # Nothing cleaned it up.
+    assert the_hold(old).status == 'held'  # Nothing cleaned it up.
     assert states(restaurant) == {1: 'available'}
     assert all(slot['available'] for slot in availability(restaurant)['slots'])
 
     new = held(restaurant, table)
-    assert Booking.objects.get(reference=old['reference']).status == 'expired'
     response = checkout(old, guest)
     assert (response.status_code, response.data['code']) == (409, 'hold_expired')
-    assert Booking.objects.get(reference=new['reference']).status == 'held'
+    assert [entry['reference'] for entry in active_holds()] == [new['reference']]
 
 
 @pytest.mark.parametrize('old_status', ['pending_payment', 'payment_failed'])
@@ -603,7 +612,7 @@ def test_a_failed_hold_keeps_the_first(restaurant):
     held(restaurant, second)
     response = hold(restaurant, second, hold_token=mine['hold_token'])
     assert response.status_code == 409
-    assert Booking.objects.get(reference=mine['reference']).status == 'held'
+    assert the_hold(mine).status == 'held'
 
 
 def test_a_guest_can_move_their_hold_on_the_same_table(restaurant, table):
@@ -682,7 +691,7 @@ def test_extend_only_once(restaurant, table, clock):
     booking = held(restaurant, table)
     clock.move(minutes=2)
     assert act('extend', booking).status_code == 200
-    saved = Booking.objects.get()
+    saved = the_hold(booking)
     assert saved.hold_expires_at - saved.created_at == timedelta(minutes=6)
 
     response = act('extend', booking)
@@ -728,7 +737,7 @@ def test_another_persons_token_is_refused(restaurant, guest):
     assert act('release', mixed).status_code == 404
     assert checkout(mixed, guest).status_code == 404
     assert act('release', {**mine, 'reference': 'SWT-ZZZZ'}).status_code == 404
-    assert set(Booking.objects.values_list('status', flat=True)) == {'held'}
+    assert len(active_holds()) == 2
 
 
 # The secret token
@@ -740,15 +749,19 @@ def test_the_token_is_shown_only_once(
     caplog.set_level(logging.DEBUG)
     booking = held(restaurant, table)
     token = booking['hold_token']
-    saved = Booking.objects.get()
+    saved = the_hold(booking)
     assert saved.hold_token_hash != token
-    assert token not in str(list(Booking.objects.values()))
+    assert token not in str(active_holds())
 
     answers = [
         act('extend', booking),
         hold(restaurant, table),  # 409
         checkout(booking, guest),
         checkout(booking, guest),
+    ]
+    saved = Booking.objects.get()
+    assert token not in str(list(Booking.objects.values()))
+    answers += [
         admin_client.get('/admin/bookings/booking/'),
         admin_client.get(f'/admin/bookings/booking/{saved.pk}/change/'),
     ]
@@ -818,8 +831,7 @@ def test_an_expired_hold_is_never_confirmed(restaurant, table, guest, clock):
         'detail': 'This hold has expired. Please choose a table again.',
         'code': 'hold_expired',
     }
-    assert Booking.objects.get().user is None
-    assert not Booking.objects.filter(status='confirmed').exists()
+    assert not Booking.objects.exists()
 
 
 def test_checkout_needs_login_and_contact_details(restaurant, table, guest):
@@ -829,7 +841,7 @@ def test_checkout_needs_login_and_contact_details(restaurant, table, guest):
     assert response.status_code == 400
     assert set(response.data) == set(CONTACT)
     assert checkout(booking, guest, contact_phone='call me').status_code == 400
-    assert Booking.objects.get().status == 'held'
+    assert the_hold(booking).status == 'held'
 
 
 def test_another_account_cannot_check_out(restaurant, table, guest):
@@ -852,8 +864,8 @@ def copy_of(booking, **changes):
 
 @pytest.mark.parametrize('status', Booking.Status.values)
 def test_the_database_blocks_overlaps(restaurant, table, status):
-    held(restaurant, table)
-    booking = Booking.objects.get()
+    booking = the_hold(held(restaurant, table))
+    booking.save()
     later = {
         'starts_at': booking.starts_at + timedelta(hours=2, minutes=14),
         'ends_at': booking.ends_at + timedelta(hours=2, minutes=14),
@@ -876,29 +888,24 @@ def test_the_database_blocks_overlaps(restaurant, table, status):
 
 
 def test_the_database_wants_a_deadline_for_holds(restaurant, table):
-    held(restaurant, table)
+    the_hold(held(restaurant, table)).save()
     with pytest.raises(IntegrityError, match='temporary_booking_has_deadline'):
         with transaction.atomic():
             Booking.objects.update(hold_expires_at=None)
 
 
-@pytest.mark.parametrize('choice', ['one table', 'any'])
-def test_a_block_by_the_database_gives_409(monkeypatch, restaurant, table, choice):
+def test_a_block_by_the_database_gives_409(restaurant, table, guest):
     """As if another program had saved a booking behind our back."""
-    held(restaurant, table)
-    other = make_table(restaurant, 2, max_guests=8)
-    if choice == 'any':
-        # The list of free tables is out of date too.
-        monkeypatch.setattr(services, 'free_tables', lambda *a, **k: [table])
-    monkeypatch.setattr(
-        services, 'active_bookings', lambda bookings: bookings.none()
-    )
-    response = hold(restaurant, table if choice == 'one table' else 'any')
+    mine = held(restaurant, table)
+    other = the_hold(mine)
+    other.reference, other.hold_token_hash = 'SWT-OTHER', None
+    other.status = 'confirmed'
+    other.save()
+    response = checkout(mine, guest)
     assert response.status_code == 409
-    assert response.json()['code'] == 'table_taken'
-    if choice == 'one table':
-        assert [t['id'] for t in response.json()['alternatives']] == [str(other.pk)]
-    assert Booking.objects.count() == 1
+    # A code that the frontend knows here already.
+    assert response.json()['code'] == 'hold_expired'
+    assert Booking.objects.get().reference == 'SWT-OTHER'
 
 
 def test_a_used_reference_is_not_used_again(monkeypatch, restaurant):
@@ -911,7 +918,7 @@ def test_a_used_reference_is_not_used_again(monkeypatch, restaurant):
 
 
 def test_admin_can_only_look(restaurant, table, admin_client):
-    held(restaurant, table)
+    the_hold(held(restaurant, table)).save()
     pk = Booking.objects.get().pk
     assert admin_client.get('/admin/bookings/booking/add/').status_code == 403
     url = f'/admin/bookings/booking/{pk}/delete/'

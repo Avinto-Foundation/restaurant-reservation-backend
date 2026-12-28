@@ -1,0 +1,12 @@
+# The services this project needs. Start them with: docker compose up -d
+services:
+  redis:
+    image: redis:8-alpine
+    container_name: restaurant-redis
+    # noeviction: when the memory is full, Redis refuses new holds instead of
+    # quietly dropping old ones.
+    command: redis-server --maxmemory 256mb --maxmemory-policy noeviction
+    # Only this computer can reach it, because it has no password.
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: unless-stopped

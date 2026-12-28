@@ -631,7 +631,9 @@ def test_paid_after_the_booking_expired(
 ):
     payment = started(booking)
     clock.move(minutes=11)
-    held(restaurant, booking.table, '12:00')  # Marks late holds of the table.
+    # Another checkout marks late payments of the table.
+    other = held(restaurant, booking.table, '12:00')
+    assert checkout(other, make_user()).status_code == 200
     assert statuses(payment) == ('pending', 'expired')
     check()
     assert statuses(payment) == ('pending', 'expired')
