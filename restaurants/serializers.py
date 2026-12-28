@@ -40,6 +40,7 @@ class PublicRestaurantSerializer(serializers.ModelSerializer):
             'timezone',
             'booking_minutes',
             'default_deposit',
+            'currency',
             'images',
         ]
 

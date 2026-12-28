@@ -17,6 +17,13 @@ from .validators import (
 )
 
 
+class Currency(models.TextChoices):
+    """The only ones the payment providers are used with."""
+
+    NPR = 'NPR', 'Nepalese rupee'
+    USD = 'USD', 'US dollar'
+
+
 class Restaurant(models.Model):
     name = models.CharField(max_length=100)
     # Made once from the name. It never changes, so shared links keep working.
@@ -49,6 +56,10 @@ class Restaurant(models.Model):
         decimal_places=2,
         default=Decimal('0'),
         validators=[MinValueValidator(Decimal('0'))],
+    )
+    # Of the deposits. A new value changes new bookings only.
+    currency = models.CharField(
+        max_length=3, choices=Currency.choices, default=Currency.NPR
     )
     # Booking rules. New values change new bookings only.
     slot_minutes = models.PositiveSmallIntegerField(
@@ -90,6 +101,10 @@ class Restaurant(models.Model):
     class Meta:
         ordering = ['name', 'id']
         constraints = [
+            models.CheckConstraint(
+                condition=models.Q(currency__in=['NPR', 'USD']),
+                name='restaurant_currency_npr_or_usd',
+            ),
             models.CheckConstraint(
                 condition=models.Q(
                     half_refund_hours__lte=models.F('full_refund_hours')

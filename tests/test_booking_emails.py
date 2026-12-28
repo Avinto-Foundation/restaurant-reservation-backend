@@ -83,7 +83,7 @@ def test_confirmed_changed_and_cancelled(
         assert open_link(message).json()['reference'] == booking.reference
     assert 'Monday 01 March 2027, 19:00' in mail.outbox[0].body
     assert 'Guests: 3' in mail.outbox[1].body
-    assert 'Refund due: 0.00' in mail.outbox[2].body
+    assert 'Refund due: NPR 0.00' in mail.outbox[2].body
 
 
 def test_the_change_email_repeats_the_refund_limit(
@@ -100,7 +100,7 @@ def test_the_restaurants_reason_is_in_the_email(
     booking = commit(lambda: book(restaurant, table, guest, paid='500'))
     commit(lambda: act(staff, booking, 'cancel', reason='Kitchen fire'))
     assert 'Reason: Kitchen fire' in mail.outbox[-1].body
-    assert 'Refund due: 500.00' in mail.outbox[-1].body
+    assert 'Refund due: NPR 500.00' in mail.outbox[-1].body
 
 
 def test_a_line_break_in_a_name_does_not_stop_the_email(guest, commit):

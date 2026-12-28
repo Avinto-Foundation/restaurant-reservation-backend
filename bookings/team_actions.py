@@ -8,6 +8,8 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
+from payments.refunds import Reason, refund_booking
+
 from . import emails
 from .availability import active_bookings, load_tables, overlapping
 from .changes import (
@@ -166,14 +168,16 @@ def cancel(bookings, actor, version, reason):
     """The restaurant cancels, so the guest gets back all they paid."""
     booking = lock_and_read(bookings)
     check_version(booking, version, actor)
+    refund = paid_deposit(booking)
     change(
         booking,
         actor,
         'cancelled_by_restaurant',
         status=Status.CANCELLED,
-        refund_due=paid_deposit(booking),
+        refund_due=refund,
         cancel_reason=reason,
     )
+    refund_booking(booking, refund, Reason.RESTAURANT_CANCELLED, actor)
     emails.send_after_commit(booking, emails.CANCELLED)
     return booking
 

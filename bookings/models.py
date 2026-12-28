@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from accounts.models import validate_phone
 from layouts.models import Table
-from restaurants.models import Restaurant
+from restaurants.models import Currency, Restaurant
 
 
 class Booking(models.Model):
@@ -92,6 +92,9 @@ class Booking(models.Model):
     deposit = models.DecimalField(
         max_digits=10, decimal_places=2, default=Decimal('0')
     )
+    currency = models.CharField(
+        max_length=3, choices=Currency.choices, default=Currency.NPR
+    )
     # Copies too: new refund rules count for new bookings only.
     full_refund_hours = models.PositiveSmallIntegerField(default=24)
     half_refund_hours = models.PositiveSmallIntegerField(default=4)
@@ -99,7 +102,7 @@ class Booking(models.Model):
     # lowers it to the percentage of that moment, so moving a booking to a
     # later day never increases the refund.
     max_refund_percent = models.PositiveSmallIntegerField(default=100)
-    # Empty until the booking is cancelled. Payments will use it.
+    # What the guest gets back in total. Empty until that is decided.
     refund_due = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
@@ -153,6 +156,10 @@ class Booking(models.Model):
                 )
                 | Q(hold_expires_at__isnull=False),
                 name='temporary_booking_has_deadline',
+            ),
+            models.CheckConstraint(
+                condition=Q(currency__in=['NPR', 'USD']),
+                name='booking_currency_npr_or_usd',
             ),
         ]
 

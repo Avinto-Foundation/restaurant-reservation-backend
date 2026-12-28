@@ -44,11 +44,11 @@ def write_email(booking, kind):
         f'Table: {booking.table.number}',
     ]
     if booking.deposit:
-        lines.append(f'Deposit: {booking.deposit}')
+        lines.append(f'Deposit: {booking.currency} {booking.deposit}')
     if kind == CANCELLED:
         if booking.cancel_reason:
             lines.append(f'Reason: {booking.cancel_reason}')
-        lines.append(f'Refund due: {booking.refund_due}')
+        lines.append(f'Refund due: {booking.currency} {booking.refund_due}')
     elif booking.deposit and booking.max_refund_percent < 100:
         lines.append(
             f'If you cancel, you get back at most '
