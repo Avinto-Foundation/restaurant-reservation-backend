@@ -9,6 +9,7 @@ from django.db.models import QuerySet
 from bookings import holds as holds_module
 from bookings import services
 from config import redis as redis_module
+from live import publish as publish_module
 from restaurants import cache as cache_module
 
 # Never the database that the server uses. The tests empty this one. Several
@@ -54,7 +55,7 @@ def commit_at_once(request, monkeypatch):
     marker = request.node.get_closest_marker('django_db')
     if marker and marker.kwargs.get('transaction'):
         return
-    for module in (services, holds_module, cache_module):
+    for module in (services, holds_module, cache_module, publish_module):
         monkeypatch.setattr(module, 'after_commit', lambda action: action())
 
 

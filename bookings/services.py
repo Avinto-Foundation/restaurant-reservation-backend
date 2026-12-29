@@ -22,6 +22,7 @@ from rest_framework.exceptions import (
 
 from config.redis import after_commit
 from layouts.models import Table
+from live.publish import announce
 
 from . import emails, holds
 from .availability import (
@@ -214,6 +215,7 @@ def hold_first(restaurant, tables, slot, party_size, user, old_token):
             confirmed = holds.confirm(hold, old_token)
             if not confirmed:
                 break
+            announce(restaurant.pk)
             return hold, token
         finally:
             if result == 'taken' and not confirmed:
@@ -351,6 +353,7 @@ def release_hold(reference, token):
         return  # The same request again. The table is already free.
     check_is_held(booking)
     holds.release(booking)
+    announce(booking.restaurant_id)
 
 
 @transaction.atomic

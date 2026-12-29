@@ -41,8 +41,12 @@ class PublicRestaurantSerializer(serializers.ModelSerializer):
             'booking_minutes',
             'default_deposit',
             'currency',
+            'full_refund_hours',
+            'half_refund_hours',
             'images',
         ]
+        # Managers change these in the booking settings, which compare them.
+        read_only_fields = ['full_refund_hours', 'half_refund_hours']
 
 
 class RestaurantResultSerializer(PublicRestaurantSerializer):
@@ -78,7 +82,11 @@ class ManageRestaurantSerializer(PublicRestaurantSerializer):
             'layout_published_at',
             'layout_published_by',
         ]
-        read_only_fields = ['slug', 'layout_published_at']
+        read_only_fields = [
+            *PublicRestaurantSerializer.Meta.read_only_fields,
+            'slug',
+            'layout_published_at',
+        ]
 
 
 DAY = 24 * 60  # Minutes

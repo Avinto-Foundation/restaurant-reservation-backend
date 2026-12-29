@@ -12,11 +12,12 @@ restaurant. The React frontend lives in a separate repository.
 
 > Built so far: user accounts, login, restaurant profiles, staff accounts, floor
 > plans, availability, table holds, bookings, changing and cancelling, staff
-> actions, emails, and deposits with Stripe and eSewa. Payments work in **test
-> mode only**.
+> actions, emails, deposits with Stripe and eSewa, and live table updates.
+> Payments work in **test mode only**.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
-PostgreSQL, Redis (table holds, rate limits, cache), Pillow (checks uploaded
+PostgreSQL, Redis (table holds, rate limits, cache, live updates), Django
+Channels and uvicorn (WebSockets), Pillow (checks uploaded
 pictures), Stripe, pytest
 
 Why it is built this way: [docs/decisions.md](docs/decisions.md).
@@ -100,8 +101,20 @@ Desktop for Redis.
 ## Run the server
 
 ```powershell
-python manage.py runserver
+python -m uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --no-proxy-headers --ws-max-size 2048
 ```
+
+- `--no-proxy-headers` is needed for the limits per IP address. Without it,
+  uvicorn believes the `X-Forwarded-For` header of a local proxy, also when
+  `NUM_PROXIES` is 0.
+- `--ws-max-size` refuses big WebSocket messages early.
+- With `DEBUG=True` it also serves the CSS of the admin site and the pictures.
+- It does not restart when you change the code. `--reload` does that, but on
+  Windows it then allows only about 500 connections. The same is true for
+  `--workers`.
+
+`python manage.py runserver` still works and restarts by itself, but it has **no
+live updates**.
 
 The API is at http://127.0.0.1:8000/api/v1/ and the admin site is at
 http://127.0.0.1:8000/admin/.
@@ -153,6 +166,7 @@ Restaurant fields: only `name` is required.
 | `logo` | Empty | A picture |
 | `primary_color`, `secondary_color` | `#1A2B3C`, `#FFFFFF` | Hex colours |
 | `timezone` | `Asia/Kathmandu` | |
+| `full_refund_hours`, `half_refund_hours` | `24`, `4` | Read-only here; see [Booking settings](#booking-settings) |
 | `booking_minutes` | `120` | Length of one booking |
 | `default_deposit` | `0.00` | |
 | `currency` | `NPR` | Of the deposits: `NPR` or `USD`. A new value changes new bookings only |
@@ -358,6 +372,8 @@ be deleted there either, and neither can the restaurant. Photos still can.
 - Refunds: full **above** `full_refund_hours`, half from there down to
   `half_refund_hours`, and nothing after. With 24 and 4, exactly 24 hours before
   and exactly 4 hours before both give half.
+- Everyone can see both numbers in the public restaurant. A booking's answer has
+  the ones it was made with.
 
 ## Booking endpoints
 
@@ -473,6 +489,152 @@ a booking of another one gives 404.
   `code` `invalid_status`.
 - Every change is kept in **Booking events** in the admin site: who, what and
   when. Nobody can edit or delete them there.
+
+## Live updates
+
+An open map hears about every change over a WebSocket, usually in a fraction of a
+second. It does not have to ask the API again.
+
+| Address | Who | States |
+| --- | --- | --- |
+| `/ws/v1/restaurants/{slug}/live/` | Everyone | `held`, `booked` |
+| `/ws/v1/manage/live/` | Managers and staff | `held`, `pending`, `confirmed`, `seated`, `blocked` |
+
+### What the client sends
+
+| Message | When |
+| --- | --- |
+| `{"type": "login", "token": "<access token>"}` | Team only, as the first message. **Never put the token in the address.** |
+| `{"type": "watch", "date": "2027-03-01"}` | Within 5 seconds, and again to choose another day. Without `date` it is today |
+
+### What the server sends
+
+- `state`: every table of that day. It replaces everything the client had.
+
+  ```json
+  {
+    "type": "state",
+    "date": "2027-03-01",
+    "timezone": "Asia/Kathmandu",
+    "tables": [
+      {
+        "id": "5d2c7e14-98ab-4c3d-8e6f-7a1b2c3d4e02",
+        "busy": [
+          {
+            "from": "2027-03-01T19:00:00+05:45",
+            "until": "2027-03-01T21:15:00+05:45",
+            "state": "held"
+          }
+        ]
+      }
+    ]
+  }
+  ```
+
+- `tables`: the same without `timezone`, and only with the tables that changed.
+  Each one has its **whole** `busy` list, so replace the list of that table. An
+  empty list means that the table is free all day.
+- `paused`: `{"type": "paused"}`. The server cannot see the holds now, so a held
+  table could look free. Show a warning. A new `state` ends it.
+
+### Using it
+
+- A table is taken for a meal when `from` is before the end of that meal, turnover
+  included, and `until` is after its start. Two bookings may touch.
+- The list goes on until 16:00 of the next day, because a late meal ends there.
+- `until` includes the turnover. A block counts as `booked` for guests.
+- No message says who has a table, and none has a reference. The team loads
+  details from `floor-state/`.
+- The wrong party size is not in the messages. Compare `min_guests` and
+  `max_guests` as before.
+- When a hold runs out, the server sends the free table by itself.
+- Making a hold still checks everything again. The map is only a picture.
+
+### When the connection is lost
+
+Connect again and send `watch`. The first answer is a full `state`, so nothing is
+missed. Wait a little longer after each failure, partly random, so that not
+everybody comes back at once. Until then, ask the availability API every 15
+seconds.
+
+```js
+let tries = 0
+let socket
+
+function openMap(slug, date, onMessage) {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws'
+  const url = `${scheme}://${location.host}/ws/v1/restaurants/${slug}/live/`
+  socket = new WebSocket(url)
+  socket.onopen = () => socket.send(JSON.stringify({ type: 'watch', date }))
+  socket.onmessage = (event) => {
+    tries = 0
+    onMessage(JSON.parse(event.data))
+  }
+  socket.onclose = ({ code }) => {
+    if ([4400, 4401, 4403, 4404, 4413].includes(code)) return // Do not repeat.
+    const seconds = Math.min(30, 2 ** tries++) * (0.5 + Math.random() / 2)
+    setTimeout(() => openMap(slug, date, onMessage), seconds * 1000)
+  }
+}
+```
+
+| Code of the close | Meaning |
+| --- | --- |
+| 4400 | A wrong message |
+| 4401 | No valid login, or the token has ended. Get a new token, then connect again |
+| 4403 | This account does not work here, or not any more |
+| 4404 | No such public restaurant |
+| 4408 | No `watch` within 5 seconds |
+| 4413, 1009 | A message over 2 KB |
+| 4429 | More than 30 messages in a minute |
+| 1013 | The browser was too slow. Connect again |
+| 1012 | The server restarts. Connect again |
+
+A connection from a website that is not in `CORS_ALLOWED_ORIGINS`, or above the
+limits, is refused before it opens. The browser then shows only code 1006.
+
+### Behind a proxy, such as a demo link
+
+Example: a tunnel gives you an `https` address, sends visitors to `vite preview` on
+port 4173, and Vite passes the API on to port 8000.
+
+1. **`CORS_ALLOWED_ORIGINS`** needs the address that visitors see in the browser,
+   not the one of the proxy, exactly as shown and without a slash at the end:
+
+   ```
+   CORS_ALLOWED_ORIGINS=http://localhost:5173,http://localhost:4173,https://your-demo-address
+   ```
+
+   `http://127.0.0.1:4173` is another origin than `http://localhost:4173`. If the
+   tunnel gives you a new address, change this line and restart the server.
+
+2. **Vite** must pass on `/ws` with `ws: true`. `vite preview` uses the rules of
+   `server.proxy` unless it has its own:
+
+   ```js
+   server: {
+     proxy: {
+       '/api': 'http://127.0.0.1:8000',
+       '/media': 'http://127.0.0.1:8000',
+       '/ws': { target: 'http://127.0.0.1:8000', ws: true },
+     },
+   },
+   preview: { allowedHosts: ['your-demo-address'] }, // Without https://
+   ```
+
+   - **Do not set `rewriteWsOrigin`.** It replaces the `Origin` header, and the
+     check of allowed websites would then be useless.
+   - Leave `X-Forwarded-For` as it is.
+
+3. **`NUM_PROXIES=1`**. All visitors reach Django from the same address, so with 0
+   they share one limit: 50 maps and 10 holds a minute for everybody together. With
+   1, the last address in `X-Forwarded-For` counts, which the tunnel has added.
+   - If you set `xfwd: true` in Vite's proxy, Vite adds one more address. Then it
+     is `NUM_PROXIES=2`.
+   - This only works when your tunnel sends `X-Forwarded-For`. Cloudflare Tunnel
+     and ngrok do.
+   - Ports 4173 and 8000 must then be closed to other computers. Somebody who
+     reaches them without the tunnel could invent an address.
 
 ## Payments
 
@@ -594,6 +756,12 @@ pytest
 Redis must run. The tests empty its database 15 and never use the normal one, and
 they stop if `REDIS_URL` points to 15.
 
+This includes three tests with 200 holds or requests at the same moment. Do not run
+them next to a live website: PostgreSQL and Redis are shared.
+
+`tools/live_load_test.py` measures the live updates with 300 viewers. pytest does not
+run it. The instructions are at its top.
+
 ## Environment variables
 
 | Name | Purpose | Required |
@@ -601,7 +769,7 @@ they stop if `REDIS_URL` points to 15.
 | `SECRET_KEY` | Signs sessions and tokens; keep it private | Yes |
 | `DEBUG` | Shows detailed errors; use only in development | No (default `False`) |
 | `ALLOWED_HOSTS` | Host names the site may use, separated by commas | When `DEBUG` is `False` |
-| `CORS_ALLOWED_ORIGINS` | Frontend addresses that may call the API, separated by commas | For the frontend |
+| `CORS_ALLOWED_ORIGINS` | Frontend addresses that may call the API and open live maps, separated by commas | For the frontend |
 | `NUM_PROXIES` | Your own proxies in front of the server, so the rate limit sees the real IP address | No (default `0`) |
 | `FRONTEND_URL` | The website that opens the links in emails | On a live server (default `http://localhost:5173`) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | Mail server | When `DEBUG` is `False` |
@@ -610,4 +778,6 @@ they stop if `REDIS_URL` points to 15.
 | `ESEWA_PRODUCT_CODE`, `ESEWA_SECRET_KEY` | eSewa sandbox shop | For eSewa |
 | `ESEWA_STATUS_URL` | eSewa's status check, on a known sandbox host only | No (default on `rc.esewa.com.np`) |
 | `REDIS_URL` | Redis for holds, rate limits and cache | When `DEBUG` is `False` (otherwise `redis://127.0.0.1:6379/0`) |
+| `DB_POOL_SIZE` | The most PostgreSQL connections of one server process | No (default `20`) |
+| `LIVE_MAX_CONNECTIONS`, `LIVE_MAX_PER_ADDRESS` | The most live maps of one server process, in total and from one IP address | No (default `2000` and `50`) |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

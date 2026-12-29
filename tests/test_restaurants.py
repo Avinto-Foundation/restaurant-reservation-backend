@@ -154,6 +154,8 @@ def test_manager_creates_a_restaurant():
         'booking_minutes': 120,
         'default_deposit': '0.00',
         'currency': 'NPR',
+        'full_refund_hours': 24,
+        'half_refund_hours': 4,
         'images': [],
         'is_published': False,
         'layout_status': 'draft',

@@ -13,6 +13,8 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import APIException
 
+from live.publish import announce
+
 from .models import Booking, BookingEvent
 
 Status = Booking.Status
@@ -116,6 +118,8 @@ def record(booking, actor, action, changes=None):
         changes=changes or {},
         created_at=timezone.now(),
     )
+    # Every change of a booking or block comes through here.
+    announce(booking.restaurant_id)
 
 
 def change(booking, actor, action, **fields):

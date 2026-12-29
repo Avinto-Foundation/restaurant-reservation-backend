@@ -53,6 +53,10 @@ def env_bool(name, default):
     return value in ('true', '1', 'yes')
 
 
+def env_int(name, default):
+    return int(os.getenv(name, '').strip() or default)
+
+
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
@@ -126,6 +130,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'config.wsgi.application'
+ASGI_APPLICATION = 'config.asgi.application'
 
 
 # Database
@@ -139,11 +144,23 @@ DATABASES = {
         "PASSWORD": require_env("DB_PASSWORD"),
         "HOST": require_env("DB_HOST"),
         "PORT": require_env("DB_PORT"),
-        # Opening a connection takes far longer than a query. A server that
-        # reuses its threads keeps each connection for a minute. runserver
-        # makes a new thread for every request, so it gains nothing here.
-        "CONN_MAX_AGE": 60,
+        # Opening a connection takes far longer than a query, so they are
+        # kept in a pool that all threads share. CONN_MAX_AGE must be 0 with
+        # it. Under ASGI every request has a new thread, so a connection that
+        # belongs to a thread would never be used again.
+        "CONN_MAX_AGE": 0,
+        # The pool tests a connection before a request gets it.
         "CONN_HEALTH_CHECKS": True,
+        "OPTIONS": {
+            "pool": {
+                "min_size": 1,
+                # Of each server process. All processes together must stay
+                # well below the 100 connections that PostgreSQL allows.
+                "max_size": env_int('DB_POOL_SIZE', 20),
+                # How many seconds a request waits for one, before a 503.
+                "timeout": 10,
+            },
+        },
     }
 }
 
@@ -155,6 +172,12 @@ if DEBUG and not os.getenv('REDIS_URL', '').strip():
     REDIS_URL = 'redis://127.0.0.1:6379/0'
 else:
     REDIS_URL = require_env('REDIS_URL')
+
+
+# Live maps: how many WebSockets one server process accepts, in total and from
+# one IP address. NUM_PROXIES decides which address counts, as in the API.
+LIVE_MAX_CONNECTIONS = env_int('LIVE_MAX_CONNECTIONS', 2000)
+LIVE_MAX_PER_ADDRESS = env_int('LIVE_MAX_PER_ADDRESS', 50)
 
 
 # Users and login
@@ -180,7 +203,8 @@ REST_FRAMEWORK = {
     },
     # How many of our own proxies stand in front of the server. With 0, the
     # X-Forwarded-For header is ignored, because anybody can fake it.
-    'NUM_PROXIES': int(os.getenv('NUM_PROXIES', '').strip() or 0),
+    'NUM_PROXIES': env_int('NUM_PROXIES', 0),
+    'EXCEPTION_HANDLER': 'config.errors.handle',
 }
 
 SIMPLE_JWT = {
