@@ -152,6 +152,7 @@ All paths start with `/api/v1/`.
 | `GET manage/staff/` | List active staff | Manager |
 | `POST manage/staff/` | Add staff: `email`, `full_name`, `password` | Manager |
 | `DELETE manage/staff/{id}/` | Remove staff; `id` is the user's id | Manager |
+| `GET manage/team/` | Show [where you work](#where-you-work) | Manager, staff |
 | `GET restaurants/` | List and [search](#searching) published restaurants, 20 per page (`?page=2`) | Everyone |
 | `GET restaurants/{slug}/` | Show one published restaurant | Everyone |
 | `GET cities/` | List the cities of published restaurants, such as `["Kathmandu", "Pokhara"]` | Everyone |
@@ -179,6 +180,30 @@ here; see [Publishing the layout](#publishing-the-layout).
 - The API finds the restaurant from the logged-in user. An id from another
   restaurant gives 404.
 - A second `POST manage/restaurant/` gives 409.
+
+### Where you work
+
+`GET manage/team/` tells managers and staff which restaurant they work for. It is
+read-only:
+
+```json
+{
+  "name": "Lakeside Kitchen",
+  "slug": "lakeside-kitchen",
+  "logo": "http://127.0.0.1:8000/media/logos/3f2a9c.png",
+  "timezone": "Asia/Kathmandu",
+  "currency": "NPR",
+  "turnover_minutes": 15,
+  "is_published": true,
+  "layout_status": "published",
+  "role": "staff"
+}
+```
+
+- `logo` is `null` without a picture. `layout_status` is `draft` or `published`, and
+  `role` is `manager` or `staff`.
+- No login, or a removed account, gives 401. A guest gives 403, and a manager or staff
+  member without a restaurant 404.
 
 ### Searching
 

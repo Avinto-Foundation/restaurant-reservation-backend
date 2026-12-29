@@ -89,6 +89,26 @@ class ManageRestaurantSerializer(PublicRestaurantSerializer):
         ]
 
 
+class TeamRestaurantSerializer(serializers.ModelSerializer):
+    """What the staff pages need to know about their own restaurant."""
+
+    layout_status = serializers.CharField(read_only=True)
+
+    class Meta:
+        model = Restaurant
+        fields = [
+            'name',
+            'slug',
+            'logo',
+            'timezone',
+            'currency',
+            'turnover_minutes',
+            'is_published',
+            'layout_status',
+        ]
+        read_only_fields = fields
+
+
 DAY = 24 * 60  # Minutes
 
 
