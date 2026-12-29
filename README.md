@@ -424,6 +424,10 @@ layout are both published.
   date: 00:30 after a Friday evening is on Saturday.
 - `slots` lists the starting times that are not in the past, up to 365 days
   ahead. The meal must end before closing time; the turnover may run later.
+- Each slot has `starts_at`, `ends_at` and `blocked_until`, which is `ends_at` plus the
+  turnover (the cleaning time). Compare it with `until` in the
+  [live messages](#what-the-server-sends): a table is busy for a slot when
+  `from` < `blocked_until` and `until` > `starts_at`.
 - `tables` is `null` until you send a `time`. Each table's `state` is
   `available`, `held`, `booked` or `unsuitable` (wrong party size). It never says
   who has the table. A time that is not a slot gives an empty list.

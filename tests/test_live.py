@@ -3,7 +3,7 @@
 import asyncio
 import json
 import time as clock_time
-from datetime import time, timedelta
+from datetime import date, time, timedelta
 from importlib import reload
 from urllib.parse import urlsplit
 
@@ -27,6 +27,7 @@ from restaurants.models import OpeningPeriod, Restaurant
 from test_booking_management import book, mine
 from test_bookings import (
     Clock,
+    availability,
     checkout,
     client_for,
     held,
@@ -1042,3 +1043,23 @@ def test_refund_rules_change_only_in_the_booking_settings(restaurant):
     )
     assert answer.status_code == 200
     assert answer.json()['full_refund_hours'] == 24
+
+
+def test_a_slot_ends_as_late_as_in_the_live_messages():
+    restaurant = make_restaurant()
+    table = make_table(restaurant)
+    book(restaurant, table, make_user())
+    slot = next(
+        slot
+        for slot in availability(restaurant)['slots']
+        if slot['time'] == '19:00'
+    )
+    # Two hours for the meal and 15 minutes for cleaning.
+    assert slot['ends_at'] == '2027-03-01T21:00:00+05:45'
+    assert slot['blocked_until'] == '2027-03-01T21:15:00+05:45'
+
+    day = date(2027, 3, 1)
+    reading = state.read_days(restaurant.pk, state.read_info(restaurant.pk), [day])
+    period = reading.days[day][state.PUBLIC][table.pk][0]
+    assert period['from'] == slot['starts_at']
+    assert period['until'] == slot['blocked_until']
