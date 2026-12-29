@@ -11,6 +11,7 @@ from accounts.models import User
 from accounts.serializers import UserSerializer
 from bookings.search import with_free_tables
 from bookings.serializers import SearchSerializer
+from bookings.team_views import TeamView
 
 from .models import Membership, Restaurant
 from .permissions import IsManager
@@ -21,6 +22,7 @@ from .serializers import (
     RestaurantImageSerializer,
     RestaurantResultSerializer,
     StaffCreateSerializer,
+    TeamRestaurantSerializer,
 )
 
 
@@ -140,6 +142,16 @@ class ManageStaffDeleteView(StaffQuerysetMixin, generics.DestroyAPIView):
         # Keep the account and its history, but block login and old tokens.
         user.is_active = False
         user.save(update_fields=['is_active'])
+
+
+class TeamRestaurantView(TeamView):
+    """Where the logged-in manager or staff member works, and as what."""
+
+    def get(self, request):
+        serializer = TeamRestaurantSerializer(
+            self.get_restaurant(), context={'request': request}
+        )
+        return Response({**serializer.data, 'role': request.user.role})
 
 
 class PublicPagination(PageNumberPagination):

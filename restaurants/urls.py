@@ -36,6 +36,12 @@ urlpatterns = [
         views.ManageStaffDeleteView.as_view(),
         name='manage-staff',
     ),
+    # Managers and staff
+    path(
+        'manage/team/',
+        views.TeamRestaurantView.as_view(),
+        name='manage-team',
+    ),
     # Public
     path('cities/', views.CityListView.as_view(), name='cities'),
     path(

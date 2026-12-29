@@ -7,6 +7,7 @@ from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError
 from django.urls import reverse
+from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIClient
 
@@ -19,6 +20,7 @@ User = get_user_model()
 RESTAURANT = '/api/v1/manage/restaurant/'
 IMAGES = '/api/v1/manage/restaurant/images/'
 STAFF = '/api/v1/manage/staff/'
+TEAM = '/api/v1/manage/team/'
 PUBLIC = '/api/v1/restaurants/'
 LOGIN = '/api/v1/auth/login/'
 REFRESH = '/api/v1/auth/refresh/'
@@ -517,3 +519,67 @@ def test_admin_shows_a_form_error_when_roles_differ(client, restaurant, staff):
     )
     assert response.status_code == 200
     assert 'role' in response.context['adminform'].form.errors
+
+# Where the team works
+
+
+@pytest.mark.parametrize('role', ['staff', 'manager'])
+def test_the_team_sees_where_it_works(
+    restaurant, other_restaurant, manager, staff, role
+):
+    restaurant.logo.save('logo.png', picture())
+    answer = client_for({'staff': staff, 'manager': manager}[role]).get(TEAM)
+    assert answer.status_code == 200
+    # Exactly these: no list of staff and no personal details.
+    assert answer.json() == {
+        'name': 'Momo House',
+        'slug': 'momo-house',
+        'logo': f'http://testserver{restaurant.logo.url}',
+        'timezone': 'Asia/Kathmandu',
+        'currency': 'NPR',
+        'turnover_minutes': 15,
+        'is_published': False,
+        'layout_status': 'draft',
+        'role': role,
+    }
+
+
+def test_the_team_page_follows_the_restaurant(restaurant, staff):
+    restaurant.is_published = True
+    restaurant.layout_published_at = timezone.now()
+    restaurant.turnover_minutes = 20
+    restaurant.save()
+    answer = client_for(staff).get(TEAM).json()
+    assert answer['logo'] is None
+    assert answer['is_published'] is True
+    assert answer['layout_status'] == 'published'
+    assert answer['turnover_minutes'] == 20
+
+
+def test_everybody_sees_only_their_own_restaurant(staff, other_staff):
+    url = f'{TEAM}?slug=momo-house'
+    assert client_for(other_staff).get(url).json()['slug'] == 'other-place'
+
+
+def test_who_cannot_see_the_team_page(restaurant):
+    assert APIClient().get(TEAM).status_code == 401
+    guest = make_user('guest@example.com', 'guest')
+    assert client_for(guest).get(TEAM).status_code == 403
+    for role in ('manager', 'staff'):
+        user = make_user(f'no-restaurant-{role}@example.com', role)
+        assert client_for(user).get(TEAM).status_code == 404
+
+
+def test_removed_staff_lose_the_team_page(api, staff):
+    client = APIClient()
+    login = {'email': staff.email, 'password': PASSWORD}
+    token = client.post(LOGIN, login).data['access']
+    client.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+    assert client.get(TEAM).status_code == 200
+    assert api.delete(f'{STAFF}{staff.pk}/').status_code == 204
+    assert client.get(TEAM).status_code == 401
+
+
+@pytest.mark.parametrize('method', ['post', 'put', 'patch', 'delete'])
+def test_the_team_page_is_read_only(api, method):
+    assert getattr(api, method)(TEAM, {'name': 'X'}).status_code == 405
