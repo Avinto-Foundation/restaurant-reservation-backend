@@ -85,3 +85,7 @@ def set_refund_status(refund, status, actor, why='', **fields):
         why=why,
         amount=str(refund.amount),
     )
+    if status == RefundStatus.SUCCEEDED:
+        from . import emails  # It uses the bookings, which use this module.
+
+        emails.write_email(refund.payment, emails.Kind.REFUND_SENT, refund)

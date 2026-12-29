@@ -302,12 +302,17 @@ def follow_up(pk):
     found = get_provider(refund.payment.provider).find_refund(refund)
     if found:
         adopt(pk, found)
-    elif refund.status == Status.PROCESSING and not refund.provider_refund_id:
+    elif (
+        refund.status == Status.PROCESSING
+        and not refund.provider_refund_id
+        # This job may be late, and a new try may be running right now.
+        and refund.last_try_at <= timezone.now() - STUCK_AFTER
+    ):
         end_failed_try(pk, True, 'The last try was interrupted.')
 
 
-def send_due_refunds():
-    """Return how many refunds could not be handled because of an error."""
+def due_work():
+    """Return pairs of what to do, follow_up or send_refund, and the id."""
     now = timezone.now()
     # Only providers with a refund API and with their keys.
     names = [
@@ -322,11 +327,17 @@ def send_due_refunds():
     due = refunds.filter(
         Q(status=Status.QUEUED) | Q(status=Status.FAILED, next_try_at__lte=now)
     )
-    # Read both lists first, so one run tries each refund only once.
+    # Both lists are read first, so one run tries each refund only once.
     work = [(follow_up, pk) for pk in sent_before.values_list('pk', flat=True)]
-    work += [(send_refund, pk) for pk in due.values_list('pk', flat=True)]
+    return work + [
+        (send_refund, pk) for pk in due.values_list('pk', flat=True)
+    ]
+
+
+def send_due_refunds():
+    """Return how many refunds could not be handled because of an error."""
     errors = 0
-    for action, pk in work:
+    for action, pk in due_work():
         try:
             action(pk)
         except ProviderUnavailable:

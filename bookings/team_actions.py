@@ -210,7 +210,7 @@ def cancel(bookings, actor, version, reason):
         cancel_reason=reason,
     )
     refund_booking(booking, refund, Reason.RESTAURANT_CANCELLED, actor)
-    emails.send_after_commit(booking, emails.CANCELLED)
+    emails.write_email(booking, emails.Kind.CANCELLED)
     return booking
 
 

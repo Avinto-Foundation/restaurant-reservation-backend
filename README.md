@@ -12,11 +12,13 @@ restaurant. The React frontend lives in a separate repository.
 
 > Built so far: user accounts, login, restaurant profiles, staff accounts, floor
 > plans, availability, table holds, bookings, changing and cancelling, staff
-> actions, emails, deposits with Stripe and eSewa, and live table updates.
+> actions, emails, deposits with Stripe and eSewa, live table updates, and
+> background jobs.
 > Payments work in **test mode only**.
 
 **Stack:** Django 6.1, Django REST Framework, JWT login (Simple JWT),
-PostgreSQL, Redis (table holds, rate limits, cache, live updates), Django
+PostgreSQL, Redis (table holds, rate limits, cache, live updates, job queue),
+Celery (emails and regular jobs), Django
 Channels and uvicorn (WebSockets), Pillow (checks uploaded
 pictures), Stripe, pytest
 
@@ -112,6 +114,9 @@ python -m uvicorn config.asgi:application --host 127.0.0.1 --port 8000 --no-prox
 - It does not restart when you change the code. `--reload` does that, but on
   Windows it then allows only about 500 connections. The same is true for
   `--workers`.
+
+Emails, reminders, refunds and payment checks also need the
+[worker and beat](#background-jobs).
 
 `python manage.py runserver` still works and restarts by itself, but it has **no
 live updates**.
@@ -419,6 +424,10 @@ layout are both published.
   date: 00:30 after a Friday evening is on Saturday.
 - `slots` lists the starting times that are not in the past, up to 365 days
   ahead. The meal must end before closing time; the turnover may run later.
+- Each slot has `starts_at`, `ends_at` and `blocked_until`, which is `ends_at` plus the
+  turnover (the cleaning time). Compare it with `until` in the
+  [live messages](#what-the-server-sends): a table is busy for a slot when
+  `from` < `blocked_until` and `until` > `starts_at`.
 - `tables` is `null` until you send a `time`. Each table's `state` is
   `available`, `held`, `booked` or `unsuitable` (wrong party size). It never says
   who has the table. A time that is not a slot gives an empty list.
@@ -716,7 +725,7 @@ A second payment for one booking is always refunded.
 
 ### Refunds
 
-- `check_payments` sends Stripe refunds. After 5 failed tries a refund becomes
+- The worker sends Stripe refunds. After 5 failed tries a refund becomes
   `manual_needed`.
 - eSewa documents no refund API, so its refunds are `manual_needed` from the start.
   A manager sends the money and then calls `complete/`. For Stripe this first asks
@@ -725,10 +734,11 @@ A second payment for one booking is always refunded.
   Money that has been sent stays sent, so it can then only go up. When the
   restaurant cancelled, it is always full.
 
-### The command
+### Checking payments
 
-Let a scheduler run this **every minute**. Without it, no refund is sent, no offer
-ends, and a guest who closes the browser is not confirmed by eSewa:
+The [worker](#background-jobs) checks open payments, ends unanswered offers and sends
+refunds every minute. Without it, no refund is sent, no offer ends, and a guest who
+closes the browser is not confirmed by eSewa. This does it once by hand:
 
 ```powershell
 python manage.py check_payments
@@ -752,25 +762,98 @@ python manage.py check_payments
 Every step is kept in **Payment events** in the admin site. PostgreSQL itself
 refuses to change or delete these rows.
 
-## Emails
+## Background jobs
 
-Guests get an email when a booking is confirmed, changed or cancelled. It is sent
-after the change is saved, so a failed email never undoes anything; the server
-log shows it.
-
-With `DEBUG=True` emails are only shown in the terminal. Otherwise they go to the
-`SMTP_*` server in `.env`.
-
-Send the 24-hour reminders with this command. Let a scheduler run it every few
-minutes:
+Two programs run next to the server. Neither uses a port:
 
 ```powershell
-python manage.py send_reminders
+python -m celery -A config worker --pool threads --concurrency 4 -l INFO
+python -m celery -A config beat -l INFO
 ```
 
-Each booking gets one reminder, also when two commands run at once. Moving a
-booking to another time gives it a new one. Bookings made less than 24 hours
-before get none.
+- The **worker** does the jobs. More than one may run.
+- **Beat** only says when. Run **exactly one**.
+- On Windows, `--pool threads` is needed. Celery does not officially support Windows,
+  but this works. On Linux you can leave it out.
+- Restart both after you change the code or `.env`.
+
+| Job | How often |
+| --- | --- |
+| Send waiting emails | At once, and every minute |
+| Check open payments, end unanswered offers, send refunds | Every minute |
+| Save reminders | Every 5 minutes |
+| Delete the content of old emails | Every hour |
+
+**If the worker stops,** bookings and payments still work, but no email and no refund
+goes out. The work waits in PostgreSQL, and the worker does it when it starts again.
+Redis only carries short notes with an id. It uses database 1 for them
+(`JOBS_REDIS_URL`), and the queue has the name of the PostgreSQL database in it, so two
+copies of this project with different databases do not take each other's jobs.
+
+The same work by hand, once: `python manage.py check_payments`, `send_reminders` and
+`send_emails`.
+
+## Emails
+
+| Email | When |
+| --- | --- |
+| Confirmed, changed, cancelled | At once |
+| Reminder | 24 hours before. Bookings made later than that get none |
+| Payment failed | At once, while the guest can still try again |
+| Refund sent | When Stripe has confirmed it, or a manager has completed it |
+| Paid twice, paid too late, choose another table, offer closed | At once |
+
+An email is saved in the same transaction as the change, so it cannot get lost. The
+worker sends it as HTML and plain text.
+
+### Console or real emails
+
+`EMAIL_MODE=console` only shows emails in the terminal of the worker. `EMAIL_MODE=smtp`
+really sends them with the `SMTP_*` settings. The default is `console` with
+`DEBUG=True`, and `smtp` otherwise. Emails that were shown in the console count as done
+and are not sent later.
+
+Try it with your own address:
+
+```powershell
+python manage.py send_test_email you@gmail.com
+```
+
+Reserved test addresses never get a real email: `example.com`, `example.net`,
+`example.org`, and everything under `.test`, `.example`, `.invalid` and `.localhost`.
+
+### When sending fails
+
+The admin site shows every email under **Outgoing emails**.
+
+| Status | Meaning |
+| --- | --- |
+| `waiting` | Goes out soon, or is tried again after 1, 5, 15 minutes, then 1, 4, 12, 24 hours |
+| `sending` | The mail server has it right now |
+| `sent` | The mail server took it. It can still come back later, for example for an unknown address |
+| `failed` | Given up after 8 tries, or refused for good |
+| `unclear` | The connection broke while the server took it. Perhaps it arrived |
+| `skipped` | A reserved address, or out of date, such as a reminder for a cancelled booking |
+
+Choose `failed` or `unclear` emails and the action **Try again**. An unclear one may then
+arrive twice, so it is never repeated by itself.
+
+**Privacy:** 30 days after an email was sent or skipped, its address, subject and content
+are deleted. That it was sent, and when, stays. `failed` and `unclear` emails keep theirs,
+because you may still want to send them. The secure link is never saved.
+
+### Limits of Gmail
+
+A free Gmail account may send [500 emails in a day](https://support.google.com/mail/answer/22839),
+and a Google Workspace account [2,000](https://support.google.com/a/answer/166852). In
+`SMTP_PASSWORD` it needs an *app password*, not your normal one.
+
+- We stop at `EMAIL_DAILY_LIMIT` (400 in 24 hours) and `EMAIL_PER_MINUTE` (20). The other
+  emails wait. Nothing fails.
+- If Gmail itself says that it was too much, everything waits an hour. This does not count
+  as a failed try.
+- 400 leaves room for what you send by hand. For more bookings than that, use a mail
+  service made for it: only the `SMTP_*` settings change.
 
 ## Run the tests
 
@@ -779,7 +862,8 @@ pytest
 ```
 
 Redis must run. The tests empty its database 15 and never use the normal one, and
-they stop if `REDIS_URL` points to 15.
+they stop if `REDIS_URL` points to 15. They never send a real email, and their jobs never
+reach your worker.
 
 This includes three tests with 200 holds or requests at the same moment. Do not run
 them next to a live website: PostgreSQL and Redis are shared.
@@ -797,12 +881,15 @@ run it. The instructions are at its top.
 | `CORS_ALLOWED_ORIGINS` | Frontend addresses that may call the API and open live maps, separated by commas | For the frontend |
 | `NUM_PROXIES` | Your own proxies in front of the server, so the rate limit sees the real IP address | No (default `0`) |
 | `FRONTEND_URL` | The website that opens the links in emails | On a live server (default `http://localhost:5173`) |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | Mail server | When `DEBUG` is `False` |
-| `DEFAULT_FROM_EMAIL` | Sender of the emails | When `DEBUG` is `False` |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_USE_TLS` | Mail server | With `EMAIL_MODE=smtp` |
+| `EMAIL_MODE` | `console` shows emails, `smtp` really sends them | No (default `console` with `DEBUG=True`, otherwise `smtp`) |
+| `EMAIL_DAILY_LIMIT`, `EMAIL_PER_MINUTE` | The most emails in 24 hours and in a minute; `0` means no limit | No (default `400` and `20`) |
+| `DEFAULT_FROM_EMAIL` | Sender of the emails | With `EMAIL_MODE=smtp`, unless `SMTP_USER` is an email address |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Stripe test keys | For Stripe |
 | `ESEWA_PRODUCT_CODE`, `ESEWA_SECRET_KEY` | eSewa sandbox shop | For eSewa |
 | `ESEWA_STATUS_URL` | eSewa's status check, on a known sandbox host only | No (default on `rc.esewa.com.np`) |
 | `REDIS_URL` | Redis for holds, rate limits and cache | When `DEBUG` is `False` (otherwise `redis://127.0.0.1:6379/0`) |
+| `JOBS_REDIS_URL` | Redis for the job queue, with another database number than `REDIS_URL` | No (default: database 1 of the same Redis) |
 | `DB_POOL_SIZE` | The most PostgreSQL connections of one server process | No (default `20`) |
 | `LIVE_MAX_CONNECTIONS`, `LIVE_MAX_PER_ADDRESS` | The most live maps of one server process, in total and from one IP address | No (default `2000` and `50`) |
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | PostgreSQL connection | Yes |

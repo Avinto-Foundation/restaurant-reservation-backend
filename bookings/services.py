@@ -385,7 +385,7 @@ def checkout(reference, token, user, contact):
         raise
     after_commit(partial(holds.drop, booking.restaurant_id, reference))
     if booking.status == Status.CONFIRMED:
-        emails.send_after_commit(booking, emails.CONFIRMED)
+        emails.write_email(booking, emails.Kind.CONFIRMED)
     return booking
 
 

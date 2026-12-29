@@ -163,10 +163,10 @@ package `psycopg-pool`), or a separate pooler such as PgBouncer.
 code `server_busy`. An open WebSocket keeps no connection.
 
 **The weak point:** a request keeps its connection until its answer is ready, also
-while it waits for the mail server or for Stripe. Twenty of those at once would make
-the others wait.
+while it waits for Stripe. Twenty of those at once would make the others wait. Emails
+no longer do this (part 6).
 
-**With many more users:** *processes x 20*, plus the commands, must stay well below
+**With many more users:** *processes x 20*, plus the commands and the worker, must stay well below
 100. Before that, put PgBouncer in between.
 
 ## 5. Live updates
@@ -222,27 +222,57 @@ the dining times differ. The availability page already allowed the same.
 **With many more users:** start more server processes. Each one reads once for each
 change. The limits (2,000 maps, 50 from one IP address) count in each process.
 
-## 6. Background jobs
+## 6. Background jobs and emails
 
 **Options**
 
-- *Commands that a scheduler starts*, such as cron or the Windows Task Scheduler.
-- *Celery or RQ:* workers that run all the time and take jobs from a queue.
+- *Commands that a scheduler starts*, such as cron. We had this first. It is simple, but
+  emails were sent during the request: a slow mail server made the guest wait, and a
+  failed email was lost.
 - *Threads in the web server.* Jobs are lost when it restarts.
+- *Celery with the jobs in Redis.* Fast, but our Redis may lose its data.
+- *Celery, with the work saved in PostgreSQL* (a "transactional outbox").
 
-**We chose** commands: `check_payments` every minute, and `send_reminders` every
-few minutes.
+**We chose** the last one. PostgreSQL holds the work, and Redis only says "look now".
 
-**Why:** there are only two jobs. Both read their work from PostgreSQL, so a missed
-run is caught up by the next one, and two runs at once do no harm. Holds need no
-job at all, because Redis ends them.
+**Why**
 
-**The weak point:** emails are sent during the request, after the commit. A slow
-mail server makes the guest wait, up to 10 seconds.
+- An email is a row in `mails_outgoingemail`, saved in the same transaction as the change
+  behind it. Both exist or neither.
+- After the commit, a short note goes to the worker. If the note is lost, beat asks every
+  minute anyway. So Redis needs no saving to disk.
+- Payments, offers and refunds were in PostgreSQL already.
 
-**With many more users:** move the emails to workers first. Redis can be the queue,
-but in its own database with saving to disk turned on: a lost hold is harmless, a
-lost job is not.
+**Why nothing happens twice**
+
+| Work | What prevents it |
+| --- | --- |
+| The same email saved twice | A unique key, such as `reminder`, the booking and its start time |
+| Two workers, one email | Choosing one is guarded by a lock, and its row says `sending` before the mail server hears of it |
+| Two payment checks | Each locks the payment and looks again |
+| Two refunds | The row is taken first, and Stripe gets an idempotency key |
+| Two beats | Only wasted work. Still, run one |
+
+**What cannot be promised.** SMTP has no way to ask "did you get this?". When the
+connection breaks while the server takes an email, it may have gone out. We could send it
+again (perhaps twice) or not (perhaps never). We mark it `unclear` and let a person decide:
+a missing email can still be sent, a double one cannot be taken back.
+
+**Limits of the mail server.** Gmail stops an account for up to a day after too many emails.
+So we count what went out in the last minute and the last 24 hours, and wait before that
+happens. The count is in PostgreSQL, so it is right for any number of workers.
+
+**Personal details** in sent emails are deleted after 30 days. The secure link is never
+saved; the worker makes it while sending. Error messages of mail servers often contain the
+address, so we save only their type and number.
+
+**Why not `django-celery-beat`:** it does not allow Django 6.1, and nobody needs to change
+the schedule while the site runs. It is in `config/settings.py`.
+
+**With many more users:** start more workers. At most 2 emails are sent at the same time
+(`MOST_AT_ONCE`), so a slow mail server cannot block refunds. Raise it, or give emails
+their own queue, and use a mail service instead of Gmail. Later, move old rows to an
+archive.
 
 ## 7. Search
 
@@ -350,6 +380,23 @@ it, and only **5 viewers**. The time is from the commit to the message.
 - The time of a new hold with the pool and uvicorn.
 - More than one server process, a real demo link, and Linux.
 
+### Background jobs
+
+Made on 29 December 2026 on the same laptop, with a real worker (4 threads) and beat, a
+temporary database, and a small fake mail server on the same computer.
+
+| Measured | Result |
+| --- | --- |
+| Commit to "sent", with a running worker | About 0.1 s, one email |
+| Telling the worker, during the request | About 11 ms; the first time in a process 0.3 s |
+| Telling the worker, when Redis is down | About 0.5 s |
+| An email saved while no worker ran | Sent 8 s after the worker was started, and 20 s on a busy laptop |
+| The note in Redis was deleted | Beat found the email after 9 s and 68 s, in two runs |
+| 12 emails, two workers | All sent, none twice |
+
+**Not measured yet:** a real mail server such as Gmail, how emails look in the Gmail app,
+many emails at once, a worker that runs for days, and Linux.
+
 **Docker Desktop on Windows sometimes stops for about 2 seconds.** Without any tests
 running, one ping to Redis from Windows took 2,042 ms in 20 seconds of pings, and one
 took 2,096 ms in another 50 seconds. In those same 50 seconds the slowest ping inside
@@ -358,6 +405,8 @@ container is.
 
 - During such a moment a message can take longer than 1 second, a map can show
   `paused`, and a new hold can get 503, because we wait only 1 second for Redis.
-- Three tests failed once with this timeout, and passed when they were repeated.
+- Three tests failed once with this timeout, and passed when they were repeated. Later
+  one more test and one small run of the load tool did the same, while other tests ran
+  next to them.
 - We expect Redis without Docker Desktop, as on a Linux server, not to do this, but we
   have not measured it.

@@ -89,6 +89,7 @@ class AvailabilityView(APIView):
                     'time': time,
                     'starts_at': starts_at,
                     'ends_at': local(slot.ends_at, restaurant),
+                    'blocked_until': local(slot.blocked_until, restaurant),
                     'available': free,
                 }
             )

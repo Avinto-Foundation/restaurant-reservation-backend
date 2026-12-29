@@ -632,6 +632,7 @@ def test_redis_url(debug, url, result):
             **os.environ,
             'DJANGO_SETTINGS_MODULE': 'config.settings',
             'DEBUG': debug,
+            'EMAIL_MODE': 'console',
             'REDIS_URL': url,
         },
         capture_output=True,

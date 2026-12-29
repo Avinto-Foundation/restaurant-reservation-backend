@@ -116,13 +116,13 @@ def use_test_databases(options):
         NUM_PROXIES='0',
         LIVE_MAX_CONNECTIONS=str(options.viewers + 10),
         LIVE_MAX_PER_ADDRESS=str(options.viewers + 10),
-        # No payment provider and no mail server is used.
+        # No payment provider, no mail server and no background job is used.
+        EMAIL_MODE='console',
+        JOBS_REDIS_URL='memory://',
         STRIPE_SECRET_KEY='',
         STRIPE_WEBHOOK_SECRET='',
         ESEWA_PRODUCT_CODE='',
         ESEWA_SECRET_KEY='',
-        SMTP_HOST='localhost',
-        SMTP_PASSWORD='',
     )
     return normal, name
 

@@ -1,4 +1,7 @@
-"""Emails go out after the commit and can never undo a booking."""
+"""What the emails about bookings say, and when they go out.
+
+How they are sent is in test_mails.py.
+"""
 
 import re
 from datetime import timedelta
@@ -7,11 +10,12 @@ from pathlib import Path
 
 import pytest
 from django.core import mail
-from django.core.management import CommandError, call_command
+from django.core.management import call_command
 from django.db import transaction
 
 from bookings import emails
 from bookings.models import Booking
+from mails.models import OutgoingEmail
 from test_booking_management import book, mine, move
 from test_bookings import (  # noqa: F401 (some are fixtures)
     checkout,
@@ -28,7 +32,7 @@ from test_bookings import (  # noqa: F401 (some are fixtures)
 )
 from test_staff_actions import act, block, staff, walk_in  # noqa: F401
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('worker')]
 
 
 @pytest.fixture(autouse=True)
@@ -48,13 +52,6 @@ def commit(django_capture_on_commit_callbacks):
             return action()
 
     return run
-
-
-def break_email(monkeypatch):
-    def fail(*args, **kwargs):
-        raise ConnectionError('asha@example.com was refused')
-
-    monkeypatch.setattr(emails.EmailMessage, 'send', fail)
 
 
 def open_link(message):
@@ -136,7 +133,10 @@ def test_repeating_a_checkout_sends_one_email(
 
 @pytest.mark.django_db(transaction=True)
 def test_a_failed_email_never_undoes_a_booking(monkeypatch, caplog):
-    break_email(monkeypatch)
+    def fail(*args, **kwargs):
+        raise ConnectionError('asha@example.com was refused')
+
+    monkeypatch.setattr('mails.sending.send', fail)
     restaurant = make_restaurant()
     table = make_table(restaurant)
     booking = book(restaurant, table, make_user())
@@ -152,15 +152,17 @@ def test_a_failed_email_never_undoes_a_booking(monkeypatch, caplog):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_nothing_is_sent_before_or_without_a_commit():
+def test_nothing_is_saved_or_sent_without_a_commit():
     restaurant = make_restaurant()
     table = make_table(restaurant)
     user = make_user()
     with transaction.atomic():
         book(restaurant, table, user)
         assert mail.outbox == []
+        assert OutgoingEmail.objects.count() == 1
         transaction.set_rollback(True)
     assert mail.outbox == []
+    assert not OutgoingEmail.objects.exists()
     # The hold is in Redis, so it is not undone. Nobody else has the table.
     book(restaurant, table, user, at='12:00')
     assert len(mail.outbox) == 1
@@ -175,15 +177,16 @@ def remind():
     return output.getvalue().strip()
 
 
-def test_reminders_are_sent_once(restaurant, table, guest, clock):
+def test_reminders_are_sent_once(restaurant, table, guest, clock, commit):
     booking = book(restaurant, table, guest, date='2027-03-05')
     clock.time = booking.starts_at - timedelta(hours=24, seconds=1)
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
     clock.move(seconds=1)
-    assert remind() == 'Reminders sent: 1, failed: 0'
-    assert remind() == 'Reminders sent: 0, failed: 0'
-    assert mail.outbox[0].subject == 'Reminder of your booking at Momo House'
-    assert open_link(mail.outbox[0]).status_code == 200
+    assert commit(remind) == 'Reminders saved: 1'
+    assert commit(remind) == 'Reminders saved: 0'
+    reminders = [m for m in mail.outbox if 'Reminder' in m.subject]
+    assert len(reminders) == 1
+    assert open_link(reminders[0]).status_code == 200
 
 
 def test_a_moved_booking_is_reminded_again(restaurant, table, guest, clock):
@@ -191,37 +194,43 @@ def test_a_moved_booking_is_reminded_again(restaurant, table, guest, clock):
     clock.time = booking.starts_at - timedelta(hours=20)
     remind()
     move(booking, party_size=3)  # The same time: no second reminder.
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
     booking.refresh_from_db()
     move(booking, date='2027-03-10')
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
     booking.refresh_from_db()
     clock.time = booking.starts_at - timedelta(hours=24)
-    assert remind() == 'Reminders sent: 1, failed: 0'
+    assert remind() == 'Reminders saved: 1'
 
 
 def test_who_gets_no_reminder(restaurant, table, guest, clock):
     book(restaurant, table, guest)  # Made ten hours before.
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
     booking = book(restaurant, table, guest, date='2027-03-05')
     clock.time = booking.starts_at - timedelta(hours=24)
     Booking.objects.update(status='cancelled')
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
     Booking.objects.update(status='confirmed')
     clock.time = booking.starts_at
-    assert remind() == 'Reminders sent: 0, failed: 0'
+    assert remind() == 'Reminders saved: 0'
 
 
-def test_a_failed_reminder_is_tried_again(
+def test_the_mark_and_the_email_are_saved_together(
     monkeypatch, restaurant, table, guest, clock
 ):
     booking = book(restaurant, table, guest, date='2027-03-05')
     clock.time = booking.starts_at - timedelta(hours=24)
+
+    def fail(*args):
+        raise RuntimeError
+
     with monkeypatch.context() as patch:
-        break_email(patch)
-        with pytest.raises(CommandError):
+        patch.setattr(emails, 'write_email', fail)
+        with pytest.raises(RuntimeError):
             remind()
-    assert remind() == 'Reminders sent: 1, failed: 0'
+    booking.refresh_from_db()
+    assert booking.reminder_sent_at is None
+    assert remind() == 'Reminders saved: 1'
 
 
 @pytest.mark.django_db(transaction=True)
@@ -233,8 +242,7 @@ def test_two_reminder_commands_at_once(clock):
     ]
     mail.outbox.clear()
     clock.time = bookings[0].starts_at - timedelta(hours=24)
-    results = together([emails.send_reminders] * 2)
-    assert sum(sent for sent, failed in results) == 3
+    assert sum(together([emails.save_reminders] * 2)) == 3
     assert len(mail.outbox) == 3
 
 

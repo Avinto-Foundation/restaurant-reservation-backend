@@ -1161,7 +1161,11 @@ def test_the_readme_example_works(api, restaurant):
     # The example must fit on a floor with the default size.
     floor = Floor.objects.create(restaurant=restaurant, name='A', position=1)
     readme = Path(__file__).parent.parent / 'README.md'
-    example = re.search(r'```json\n(.*?)```', readme.read_text('utf-8'), re.S)
+    example = re.search(
+        r'### Example layout\n.*?```json\n(.*?)```',
+        readme.read_text('utf-8'),
+        re.S,
+    )
 
     saved = save(api, floor, json.loads(example[1]))
 
