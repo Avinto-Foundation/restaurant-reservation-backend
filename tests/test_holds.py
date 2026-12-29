@@ -444,10 +444,11 @@ def test_availability_needs_one_query(monkeypatch, restaurant):
     assert sent == 2  # The copy, and all holds together.
 
 
-def test_a_hold_needs_four_round_trips(monkeypatch, restaurant, table):
+def test_a_hold_needs_five_round_trips(monkeypatch, restaurant, table):
     hold(restaurant, party_size=20)  # Fills the cache.
     sent = count_sent(monkeypatch, lambda: held(restaurant))
-    assert sent == 4  # The limit, the copy, take and confirm.
+    # The limit, the copy, take, confirm, and the news for the live maps.
+    assert sent == 5
 
 
 # Rate limits

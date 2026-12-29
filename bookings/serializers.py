@@ -158,6 +158,9 @@ class BookingSerializer(serializers.ModelSerializer):
             'ends_at',
             'deposit',
             'currency',
+            # The booking's own copies, not the restaurant's new rules.
+            'full_refund_hours',
+            'half_refund_hours',
             'max_refund_percent',
             'refund_due',
             'cancel_reason',

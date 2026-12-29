@@ -143,42 +143,84 @@ Then a full cache cannot stop new holds. Today both share 256 MB with the rule
 ## 4. Connections to PostgreSQL
 
 **Options:** a new connection for every request (Django's default), connections
-that stay open, a pool inside Django (needs the package `psycopg-pool`), or a
-separate pooler such as PgBouncer.
+that stay open for some time (`CONN_MAX_AGE`), a pool inside Django (needs the
+package `psycopg-pool`), or a separate pooler such as PgBouncer.
 
-**We chose** connections that stay open for 60 seconds (`CONN_MAX_AGE`).
+**We chose** Django's pool, with at most 20 connections for each server process
+(`DB_POOL_SIZE`). Before the live updates it was `CONN_MAX_AGE = 60`.
 
-**Why:** a new connection took about 240 ms on our Windows laptop. That is more
-than the goal for a whole request. No other change here saves as much time.
+**Why**
 
-**The limit:** this works on a server that reuses its threads, such as Waitress or
-Gunicorn with threads. `runserver` makes a new thread for each request, so it
-stays slow. In a rush it also opens so many connections that PostgreSQL refuses
-new ones, for every program that uses that PostgreSQL. It is for development only.
+- A new connection took about 240 ms on our Windows laptop, more than the goal for a
+  whole request. So they must be used again.
+- `CONN_MAX_AGE` ties a connection to a *thread*. Under ASGI every request gets a new
+  thread, so its connection is not used again and stays open until Python cleans up.
+  With many requests at once they pile up. `runserver` does the same, and a load test
+  used up all 100. Django says to turn it off under ASGI and to use the pool.
+- The pool belongs to the whole process. It has a hard limit, on any server.
 
-**With many more users:** every thread of every process keeps one connection, and
-PostgreSQL allows 100 by default. Before *processes x threads* gets near 100, put
-PgBouncer in between.
+**When all are busy,** a request waits up to 10 seconds and then gets 503 with the
+code `server_busy`. An open WebSocket keeps no connection.
+
+**The weak point:** a request keeps its connection until its answer is ready, also
+while it waits for the mail server or for Stripe. Twenty of those at once would make
+the others wait.
+
+**With many more users:** *processes x 20*, plus the commands, must stay well below
+100. Before that, put PgBouncer in between.
 
 ## 5. Live updates
 
 **Options**
 
-- *Asking again every few seconds (polling).* Simple, and works everywhere.
-- *Server-Sent Events.* The server pushes changes in one direction.
-- *WebSockets.* Both directions, but needs another kind of server and Django
-  Channels.
+- *Asking again every few seconds (polling).* Simple, but 300 open maps that ask
+  every 5 seconds are 60 requests per second, mostly for nothing.
+- *Server-Sent Events.* The server pushes changes in one direction. The browser
+  cannot send a login header with it, so a token would end up in the address.
+- *WebSockets.* Both directions, but needs an ASGI server and Django Channels.
 
-**We chose** polling. The API has no push.
+**We chose** WebSockets (`live/`). Polling stays as the way out when they fail.
 
-**Why:** a hold lasts minutes, so a picture that is a few seconds old is fine.
-Taking a table always checks again. Availability needs one PostgreSQL query now, so
-asking often is cheap.
+**How it works**
 
-**With many more users:** 1,000 open pages that ask every 5 seconds are 200
-requests per second. When that becomes too much, add Server-Sent Events, and let
-Redis Pub/Sub tell all server processes about a change. The holds are in Redis
-already, so this fits.
+1. A change is saved. After the commit, the server publishes only the restaurant's
+   id in Redis.
+2. Every server process has one *room* for each restaurant that somebody watches. It
+   reads the new state with one query and sends the tables that changed.
+
+**Why so**
+
+- *The message in Redis has no content.* So it can come twice or late without harm,
+  and nothing private passes through. The room always reads the truth.
+- *One reader for each room.* Messages are always in the right order, and one change
+  costs one query, not one for each viewer.
+- *Each changed table comes with its whole list.* The client only replaces it.
+- *No `channels-redis`.* Its groups would hand every viewer a message, but we need one
+  reader. The `redis` package can publish and listen, also from commands such as
+  `check_payments`.
+
+**When a hold runs out,** nothing happens in Redis that we could hear. But the room
+knows the end of every hold it shows. It sleeps until the first one, reads again and
+sends the free table. Every process does this alone.
+
+**Why nothing is missed**
+
+1. The process listens to Redis first.
+2. Then the room reads the state and sends all of it to a new viewer.
+3. A change before the reading is in it. A change after it causes the next reading.
+
+Every new connection starts at step 2, so no list of old messages is needed. When the
+connection to Redis was lost, all rooms read again. Every 30 seconds they do so
+anyway, for edits in the admin site.
+
+**If Redis is down,** the maps get `paused`, because held tables would look free.
+Bookings go on: publishing comes after the commit, and an error is only logged.
+
+**What can be guessed:** the length of a booking can hint at the number of guests, if
+the dining times differ. The availability page already allowed the same.
+
+**With many more users:** start more server processes. Each one reads once for each
+change. The limits (2,000 maps, 50 from one IP address) count in each process.
 
 ## 6. Background jobs
 
@@ -275,9 +317,47 @@ What this says:
 - The goal (95% under 200 ms) is met on a server that reuses its threads, when the
   laptop is not overloaded.
 - In 7 of 20 runs with the new code, requests got stuck for a second or more.
-  The old code did this too, in 1 of 2 runs. We did not find the cause. Measure
-  again on the real server before launch.
+  The old code did this too, in 1 of 2 runs. The delay of Docker Desktop below may
+  be the cause. Measure again on the real server before launch.
 - **Redis does not make one hold faster.** The old code was a little faster at this
   load. What Redis brings is fewer queries and no locks in PostgreSQL, one limit
   for all servers, and holds that end by themselves.
 - The open connections made the big difference.
+
+These times were measured with `CONN_MAX_AGE = 60`, before the pool of part 4.
+
+### Live updates
+
+Made on 29 December 2026 on the same laptop, with uvicorn, the website running next to
+it, and only **5 viewers**. The time is from the commit to the message.
+
+| Measured | Result |
+| --- | --- |
+| 5 viewers alone, 150 messages | Median 76 ms, 95% under 126 ms, slowest 152 ms |
+| 5 viewers and 2 API requests at once, 100 messages | Median 73 ms, 95% under 137 ms, slowest 143 ms |
+| Messages that never came | 0 |
+| Connections to PostgreSQL after 15 requests, one at a time | Pool: stayed at 3. `CONN_MAX_AGE = 60` under ASGI: from 2 to 4 |
+
+**Not measured yet**
+
+- 300 viewers, alone and with 40 API requests at once. Run
+  `python tools/live_load_test.py` on another computer.
+- The three tests with 200 holds or requests at once, since the pool came. They are
+  part of `pytest`. A small version, 4 workers with 2 connections, passed.
+- How many connections the old setting opens under ASGI with many requests at once.
+  That they pile up there follows from how Django works and from the earlier load test
+  with `runserver`.
+- The time of a new hold with the pool and uvicorn.
+- More than one server process, a real demo link, and Linux.
+
+**Docker Desktop on Windows sometimes stops for about 2 seconds.** Without any tests
+running, one ping to Redis from Windows took 2,042 ms in 20 seconds of pings, and one
+took 2,096 ms in another 50 seconds. In those same 50 seconds the slowest ping inside
+the container took 1.7 ms. So Redis is not slow, but the way from Windows into the
+container is.
+
+- During such a moment a message can take longer than 1 second, a map can show
+  `paused`, and a new hold can get 503, because we wait only 1 second for Redis.
+- Three tests failed once with this timeout, and passed when they were repeated.
+- We expect Redis without Docker Desktop, as on a Linux server, not to do this, but we
+  have not measured it.
