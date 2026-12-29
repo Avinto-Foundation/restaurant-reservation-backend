@@ -38,7 +38,7 @@ from test_bookings import (  # noqa: F401 (some are fixtures)
     together,
 )
 
-pytestmark = pytest.mark.django_db
+pytestmark = [pytest.mark.django_db, pytest.mark.usefixtures('worker')]
 
 WEBHOOK = '/api/v1/payments/webhooks/stripe/'
 WEBHOOK_SECRET = 'whsec_fake'

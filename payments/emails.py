@@ -1,94 +1,76 @@
-"""Emails about late and double payments.
+"""What the emails about payments say. mails/ saves and sends them."""
 
-A failed email never undoes or blocks anything.
-"""
+from bookings.emails import booking_rows, local_time
+from mails.models import OutgoingEmail
+from mails.outbox import save_email
 
-import logging
-from functools import partial
-from zoneinfo import ZoneInfo
-
-from django.core.mail import EmailMessage
-from django.db import transaction
-
-from .models import Payment
-
-logger = logging.getLogger(__name__)
-
-PAID_TWICE = 'paid_twice'
-PAID_TOO_LATE = 'paid_too_late'
-CHOOSE_TABLE = 'choose_table'
-OFFER_CLOSED = 'offer_closed'
+Kind = OutgoingEmail.Kind
 
 TITLES = {
-    PAID_TWICE: 'You paid twice and get one payment back',
-    PAID_TOO_LATE: 'Your payment came too late and you get it back',
-    CHOOSE_TABLE: 'Your table is gone. Please choose another one',
-    OFFER_CLOSED: 'You get your deposit back',
+    Kind.PAYMENT_FAILED: 'Your payment did not work',
+    Kind.PAID_TWICE: 'You paid twice and get one payment back',
+    Kind.PAID_TOO_LATE: 'Your payment came too late and you get it back',
+    Kind.CHOOSE_TABLE: 'Your table is gone. Please choose another one',
+    Kind.OFFER_CLOSED: 'You get your deposit back',
+    Kind.REFUND_SENT: 'Your refund has been sent',
 }
 
 
-def write_email(payment, kind):
-    from .offers import make_offer_link
+def write_email(payment, kind, refund=None):
+    """Save this email. Use inside the transaction of the change."""
     from .results import tables_to_offer
 
     booking = payment.booking
     restaurant = booking.restaurant
-    zone = ZoneInfo(restaurant.timezone)
-    start = booking.starts_at.astimezone(zone)
-    lines = [
-        f'Hello {booking.contact_name},',
-        '',
-        f'{TITLES[kind]}.',
-        '',
-        f'Restaurant: {restaurant.name}',
-        f'Reference: {booking.reference}',
-        f'Time: {start:%A %d %B %Y, %H:%M} ({restaurant.timezone})',
-        f'Guests: {booking.party_size}',
-        f'Paid: {payment.currency} {payment.amount}',
-        '',
-    ]
-    if kind == CHOOSE_TABLE:
-        until = payment.offer.expires_at.astimezone(zone)
-        lines += [
-            'Your payment arrived after your table was given to somebody else.',
-            'These tables are free now, but we cannot keep them for you:',
-            *(
-                f'- Table {table.number}, up to {table.max_guests} guests'
-                for table in tables_to_offer(booking)
-            ),
-            '',
-            'Choose one, or get all your money back:',
-            make_offer_link(payment),
-            '',
-            f'Without an answer by {until:%A %d %B, %H:%M} you get all your '
-            f'money back.',
-            'Anyone with this link can answer for you. Keep it private.',
+    paid = f'{payment.currency} {payment.amount}'
+    rows = booking_rows(booking)
+    before, after, link, button = [], [], '', ''
+    key = payment.reference
+
+    if kind == Kind.PAYMENT_FAILED:
+        rows.append(('Deposit', paid))
+        until = local_time(booking.hold_expires_at, restaurant)
+        before.append(
+            f'Your booking is not confirmed yet. We keep the table until {until}.'
+        )
+        after.append('To try again, log in and open your booking.')
+        link, button = 'booking', 'See your booking'
+    elif kind == Kind.CHOOSE_TABLE:
+        rows = [row for row in rows if row[0] != 'Table'] + [('Paid', paid)]
+        before.append(
+            'Your payment arrived after your table was given to somebody else.'
+        )
+        free = ', '.join(
+            f'table {table.number} (up to {table.max_guests} guests)'
+            for table in tables_to_offer(booking)
+        )
+        rows.append(('Free now', free))
+        until = local_time(payment.offer.expires_at, restaurant)
+        after += [
+            'We cannot keep these tables for you, so please choose soon.',
+            f'Without an answer by {until} you get all your money back.',
         ]
+        link, button = 'offer', 'Choose a table or get your money back'
+    elif kind == Kind.REFUND_SENT:
+        key = refund.reference
+        rows.append(('Refund', f'{payment.currency} {refund.amount}'))
+        after.append('It can take some days until you see it in your account.')
     else:
-        lines.append(
-            f'We are sending back {payment.currency} {payment.amount}. '
-            f'It can take some days to arrive.'
-        )
-    subject = ' '.join(f'{TITLES[kind]} - {restaurant.name}'.split())
-    return EmailMessage(subject, '\n'.join(lines), to=[booking.contact_email])
-
-
-def send(payment_id, kind):
-    try:
-        payment = Payment.objects.select_related(
-            'booking__restaurant', 'booking__table__zone'
-        ).get(pk=payment_id)
-        write_email(payment, kind).send()
-    except Exception as error:
-        # Not the error's text: it can contain the guest's address.
-        logger.error(
-            'The %s email for payment %s failed: %s',
-            kind,
-            payment_id,
-            type(error).__name__,
+        rows.append(('Paid', paid))
+        after.append(
+            f'We are sending back {paid}. It can take some days to arrive.'
         )
 
-
-def send_after_commit(payment, kind):
-    if payment.booking.contact_email:
-        transaction.on_commit(partial(send, payment.pk, kind), robust=True)
+    save_email(
+        kind,
+        key,
+        booking,
+        payment=payment,
+        title=TITLES[kind],
+        subject=f'{TITLES[kind]} - {restaurant.name}',
+        before=before,
+        rows=rows,
+        after=after,
+        link=link,
+        button=button,
+    )

@@ -1,0 +1,17 @@
+{% autoescape off %}Hello {{ name }},
+
+{{ title }}.
+{% for text in before %}
+{{ text }}
+{% endfor %}
+{% for label, value in rows %}{{ label }}: {{ value }}
+{% endfor %}{% for text in after %}
+{{ text }}
+{% endfor %}{% if url %}
+{{ button }}:
+{{ url }}
+
+Anyone with this link can open it. Keep it private.
+{% endif %}
+Sweetable
+{% endautoescape %}

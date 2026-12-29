@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 import os
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
@@ -98,6 +99,7 @@ INSTALLED_APPS = [
     'layouts',
     'bookings',
     'payments',
+    'mails',
 ]
 
 MIDDLEWARE = [
@@ -172,6 +174,53 @@ if DEBUG and not os.getenv('REDIS_URL', '').strip():
     REDIS_URL = 'redis://127.0.0.1:6379/0'
 else:
     REDIS_URL = require_env('REDIS_URL')
+
+
+# Background jobs, see config/celery.py. They have their own Redis database, so
+# they never mix with the holds.
+
+JOBS_REDIS_URL = os.getenv('JOBS_REDIS_URL', '').strip() or urlunsplit(
+    urlsplit(REDIS_URL)._replace(path='/1')
+)
+if JOBS_REDIS_URL == REDIS_URL:
+    raise ImproperlyConfigured(
+        'JOBS_REDIS_URL and REDIS_URL must use different database numbers.'
+    )
+
+CELERY_BROKER_URL = JOBS_REDIS_URL
+# With the name of the database in it. Two copies of this project with their
+# own databases then never take each other's jobs, even in one Redis.
+CELERY_TASK_DEFAULT_QUEUE = f'jobs-{DATABASES["default"]["NAME"]}'
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
+# A request must not wait long for a Redis that is down.
+CELERY_BROKER_TRANSPORT_OPTIONS = {
+    'socket_connect_timeout': 1,
+    'socket_timeout': 5,
+}
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+# Emails in the terminal stay readable.
+CELERY_WORKER_REDIRECT_STDOUTS = False
+
+
+def every(seconds, task):
+    # A job that nobody took is too old when the next one comes. So a stopped
+    # worker does not find thousands of them.
+    return {
+        'task': task,
+        'schedule': seconds,
+        'options': {'expires': seconds},
+    }
+
+
+CELERY_BEAT_SCHEDULE = {
+    'send emails': every(60, 'mails.tasks.send_emails'),
+    'check payments': every(60, 'payments.tasks.check_payments'),
+    'end offers': every(60, 'payments.tasks.end_offers'),
+    'send refunds': every(60, 'payments.tasks.send_refunds'),
+    'remind guests': every(5 * 60, 'bookings.tasks.remind_guests'),
+    'forget old emails': every(60 * 60, 'mails.tasks.forget_old_emails'),
+}
 
 
 # Live maps: how many WebSockets one server process accepts, in total and from
@@ -263,8 +312,19 @@ MEDIA_ROOT = BASE_DIR / 'media'
 # Email
 # https://docs.djangoproject.com/en/6.1/topics/email/#topic-email-configuration
 
-if DEBUG:
-    # Development: show emails in the terminal instead of sending them.
+# "console" shows emails in the terminal of the worker. "smtp" really sends them.
+EMAIL_MODE = os.getenv('EMAIL_MODE', '').strip().lower() or (
+    'console' if DEBUG else 'smtp'
+)
+if EMAIL_MODE not in ('console', 'smtp'):
+    raise ImproperlyConfigured('EMAIL_MODE must be console or smtp.')
+
+# When a limit is reached, emails wait. 0 means no limit. A free Gmail account
+# may send 500 in 24 hours, also counting what is sent by hand.
+EMAIL_DAILY_LIMIT = env_int('EMAIL_DAILY_LIMIT', 400)
+EMAIL_PER_MINUTE = env_int('EMAIL_PER_MINUTE', 20)
+
+if EMAIL_MODE == 'console':
     MAILERS = {
         'default': {
             'BACKEND': 'django.core.mail.backends.console.EmailBackend',
@@ -275,20 +335,28 @@ else:
         'default': {
             'BACKEND': 'django.core.mail.backends.smtp.EmailBackend',
             'OPTIONS': {
-                'host': os.getenv('SMTP_HOST', '').strip() or 'localhost',
+                'host': require_env('SMTP_HOST'),
                 'port': int(os.getenv('SMTP_PORT', '').strip() or 587),
                 'username': os.getenv('SMTP_USER', '').strip(),
                 'password': os.getenv('SMTP_PASSWORD', ''),
                 'use_tls': env_bool('SMTP_USE_TLS', 'true'),
-                # A slow mail server must not keep a guest waiting for long.
                 'timeout': 10,
             },
         },
     }
 
-DEFAULT_FROM_EMAIL = (
-    os.getenv('DEFAULT_FROM_EMAIL', '').strip() or 'webmaster@localhost'
-)
+DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', '').strip()
+if not DEFAULT_FROM_EMAIL:
+    # Often the user name of the mail server is the address itself.
+    smtp_user = os.getenv('SMTP_USER', '').strip()
+    if '@' in smtp_user:
+        DEFAULT_FROM_EMAIL = f'Sweetable <{smtp_user}>'
+    elif EMAIL_MODE == 'smtp':
+        raise ImproperlyConfigured(
+            'DEFAULT_FROM_EMAIL is missing. It is the sender of the emails.'
+        )
+    else:
+        DEFAULT_FROM_EMAIL = 'webmaster@localhost'
 
 # The website that opens the secure links in emails.
 FRONTEND_URL = (

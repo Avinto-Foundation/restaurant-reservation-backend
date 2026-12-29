@@ -128,11 +128,12 @@ def save_result(pk, result, actor=SYSTEM):
     else:
         set_payment_status(payment, status, actor, why, **known)
         if status == Status.FAILED:
-            booking_payment_failed(payment.booking)
+            booking_payment_failed(payment)
     return payment
 
 
-def booking_payment_failed(booking):
+def booking_payment_failed(payment):
+    booking = payment.booking
     if (
         booking.status == BookingStatus.PENDING_PAYMENT
         and booking.hold_expires_at > timezone.now()
@@ -144,6 +145,7 @@ def booking_payment_failed(booking):
             'payment_failed',
             status=BookingStatus.PAYMENT_FAILED,
         )
+        emails.write_email(payment, emails.Kind.PAYMENT_FAILED)
 
 
 # A payment has just been verified. Everything is locked.
@@ -153,13 +155,13 @@ def use_payment(payment, actor):
     """Confirm the booking, offer other tables, or give the money back."""
     booking = payment.booking
     if booking.payments.filter(counts=True).exists():
-        return give_back(payment, Reason.DUPLICATE, emails.PAID_TWICE)
+        return give_back(payment, Reason.DUPLICATE, emails.Kind.PAID_TWICE)
     if booking.status not in (
         BookingStatus.PENDING_PAYMENT,
         BookingStatus.PAYMENT_FAILED,
         BookingStatus.EXPIRED,
     ):
-        return give_back(payment, Reason.TOO_LATE, emails.PAID_TOO_LATE)
+        return give_back(payment, Reason.TOO_LATE, emails.Kind.PAID_TOO_LATE)
 
     now = timezone.now()
     in_time = (
@@ -179,7 +181,7 @@ def use_payment(payment, actor):
             return make_offer(payment, now)
     elif booking.status != BookingStatus.EXPIRED:
         change(booking, SYSTEM, 'expired', status=BookingStatus.EXPIRED)
-    return give_back(payment, Reason.TOO_LATE, emails.PAID_TOO_LATE)
+    return give_back(payment, Reason.TOO_LATE, emails.Kind.PAID_TOO_LATE)
 
 
 def confirm(payment, table, actor=SYSTEM):
@@ -227,7 +229,7 @@ def confirm(payment, table, actor=SYSTEM):
         booking.refresh_from_db()
         payment.counts = False
         raise TableTaken from error
-    booking_emails.send_after_commit(booking, booking_emails.CONFIRMED)
+    booking_emails.write_email(booking, booking_emails.Kind.CONFIRMED)
 
 
 def tables_to_offer(booking):
@@ -257,9 +259,9 @@ def make_offer(payment, now):
         'tables_offered',
         expires_at=offer.expires_at.isoformat(),
     )
-    emails.send_after_commit(payment, emails.CHOOSE_TABLE)
+    emails.write_email(payment, emails.Kind.CHOOSE_TABLE)
 
 
 def give_back(payment, reason, email):
     create_refund(payment, payment.amount, reason, SYSTEM)
-    emails.send_after_commit(payment, email)
+    emails.write_email(payment, email)

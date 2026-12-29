@@ -108,7 +108,7 @@ def cancel_booking(bookings, actor, version, expected_refund):
         refund_due=refund,
     )
     refund_booking(booking, refund, Reason.GUEST_CANCELLED, actor)
-    emails.send_after_commit(booking, emails.CANCELLED)
+    emails.write_email(booking, emails.Kind.CANCELLED)
     return booking
 
 
@@ -318,5 +318,5 @@ def move_booking(
         if is_overlap_error(error):
             raise TableTaken from error
         raise
-    emails.send_after_commit(booking, emails.CHANGED)
+    emails.write_email(booking, emails.Kind.CHANGED)
     return booking

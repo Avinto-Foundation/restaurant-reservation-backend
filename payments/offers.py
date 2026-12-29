@@ -128,7 +128,7 @@ def close_offer(offer, status, reason, actor):
         raise closed_answer()
     set_status(offer, status, actor)
     create_refund(offer.payment, offer.payment.amount, reason, actor)
-    emails.send_after_commit(offer.payment, emails.OFFER_CLOSED)
+    emails.write_email(offer.payment, emails.Kind.OFFER_CLOSED)
     return offer
 
 

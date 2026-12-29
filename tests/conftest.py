@@ -9,8 +9,14 @@ from django.db.models import QuerySet
 from bookings import holds as holds_module
 from bookings import services
 from config import redis as redis_module
+from config.celery import app as celery_app
 from live import publish as publish_module
+from mails import outbox, sending
 from restaurants import cache as cache_module
+
+# Jobs of tests stay in this process. A worker of the real website never sees
+# them, whatever is in .env.
+celery_app.conf.broker_url = 'memory://'
 
 # Never the database that the server uses. The tests empty this one. Several
 # test runs at the same time each need their own number.
@@ -76,6 +82,24 @@ def updates_clear_the_cache(monkeypatch):
         return changed
 
     monkeypatch.setattr(QuerySet, 'update', update)
+
+
+@pytest.fixture(autouse=True)
+def no_worker(settings, monkeypatch):
+    """Emails are saved, but nobody sends them. pytest-django makes sure that
+    no test can reach a mail server."""
+    settings.JOBS_REDIS_URL = 'memory://'
+    settings.EMAIL_MODE = 'smtp'
+    settings.EMAIL_DAILY_LIMIT = 400
+    settings.EMAIL_PER_MINUTE = 20
+    monkeypatch.setattr(outbox, 'tell_worker', lambda: None)
+
+
+@pytest.fixture
+def worker(no_worker, monkeypatch):
+    """A worker that sends at once, also to the reserved test addresses."""
+    monkeypatch.setattr(sending, 'is_reserved', lambda address: False)
+    monkeypatch.setattr(outbox, 'tell_worker', sending.send_waiting)
 
 
 @pytest.fixture(autouse=True)
